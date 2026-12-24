@@ -1,0 +1,70 @@
+namespace bloodpress.core
+
+test "post permalinks expand the structure with the primary category path" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate()?
+        set_option("permalink_structure", "/%category%/%post_id%/%postname%/")?
+        let stars = save_term(Term { taxonomy: "category", slug: "stars", name: "Stars" })?
+        let planets = save_term(Term { taxonomy: "category", slug: "planets", name: "Planets", parent_id: stars })?
+        let news = save_term(Term { taxonomy: "category", slug: "news", name: "News" })?
+        let p = Post { id: 42, kind: "post", status: "publish", slug: "first-light", published_local: "2026-05-01 09:30:00" }
+        let _ = save_post(p)?
+        set_post_terms(42, "category", [news, planets])?
+        assert post_permalink(p)? == "/stars/planets/42/first-light/"
+        set_post_meta(42, "_bp_primary_category", "$news")?
+        assert post_permalink(p)? == "/news/42/first-light/"
+        assert expand_structure(p, "/%year%/%monthnum%/%day%/%postname%/")? == "/2026/05/01/first-light/"
+    }
+}
+
+test "pages, terms and the front page" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate()?
+        set_option("page_on_front", "109")?
+        let parent = Post { id: 7, kind: "page", status: "publish", slug: "about" }
+        let child = Post { id: 8, kind: "page", status: "publish", slug: "team", parent_id: 7 }
+        let _ = save_post(parent)?
+        let _ = save_post(child)?
+        assert post_permalink(child)? == "/about/team/"
+        assert post_permalink(Post { id: 109, kind: "page", slug: "home" })? == "/"
+        let tag = Term { id: 3, taxonomy: "post_tag", slug: "summer" }
+        assert term_permalink(tag)? == "/tag/summer/"
+        let cat = Term { id: 4, taxonomy: "category", slug: "news" }
+        assert term_permalink(cat)? == "/category/news/"
+        assert trim_slashes("/a/b/") == "a/b"
+    }
+}
+
+test "timestamps are validated before slicing" {
+    assert is_datetime("2026-05-01 09:30:00")
+    assert is_datetime("2026-05-01T09:30:00+03:00")
+    assert !is_datetime("")
+    assert !is_datetime("2026-05-01 09:30")
+    assert !is_datetime("αβγδ-05-01 09:30:00")
+    assert !is_datetime("2026/05/01 09:30:00")
+}
+
+test "escape_html covers the five special characters" {
+    assert escape_html("<a href=\"x\">Tom & Jerry's</a>") == "&lt;a href=&quot;x&quot;&gt;Tom &amp; Jerry&#39;s&lt;/a&gt;"
+    assert escape_html("") == ""
+    assert escape_html("Καλημέρα") == "Καλημέρα"
+}
+
+test "an empty term base falls back to the WordPress default" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate()?
+        set_option("category_base", "/")?
+        set_option("tag_base", "")?
+        assert term_permalink(Term { id: 1, taxonomy: "category", slug: "news" })? == "/category/news/"
+        assert term_permalink(Term { id: 2, taxonomy: "post_tag", slug: "summer" })? == "/tag/summer/"
+    }
+}
+
+test "search and paged paths" {
+    assert encode_segment("καφές") == "%ce%ba%ce%b1%cf%86%ce%ad%cf%82"
+    assert encode_segment("a b/c") == "a%20b%2fc"
+    assert search_permalink("red dress") == "/search/red%20dress/"
+    assert paged_permalink("/", 1) == "/"
+    assert paged_permalink("/", 0) == "/"
+    assert paged_permalink("/category/news/", 3) == "/category/news/page/3/"
+}

@@ -1,0 +1,96 @@
+/// Row types for every bloodpress table. Field names match column names.
+namespace bloodpress.core
+
+/// A post, page, attachment or any other entry in `posts`. `kind` and `status` keep the
+/// WordPress vocabulary (`post`, `page`, `attachment`; `publish`, `draft`, `private`, `trash`,
+/// `future`, `inherit`) so imported data and plugin logic need no translation.
+@derive(sql.Row, Eq, Show)
+pub struct Post {
+    pub id: i64 = 0
+    pub kind: str = "post"
+    pub status: str = "draft"
+    pub slug: str = ""
+    pub title: str = ""
+    pub content: str = ""
+    pub excerpt: str = ""
+    pub author_id: i64 = 0
+    pub parent_id: i64 = 0
+    pub menu_order: i64 = 0
+    pub mime_type: str = ""
+    pub guid: str = ""
+    pub published_at: str = ""
+    pub published_local: str = ""
+    pub modified_at: str = ""
+}
+
+/// One key/value pair attached to a post, term or user.
+@derive(sql.Row, Eq, Show)
+pub struct Meta {
+    pub key: str
+    pub value: str
+}
+
+/// A category, tag or any other taxonomy term. `count` is the number of published posts.
+@derive(sql.Row, Eq, Show)
+pub struct Term {
+    pub id: i64 = 0
+    pub taxonomy: str
+    pub slug: str
+    pub name: str = ""
+    pub description: str = ""
+    pub parent_id: i64 = 0
+    pub count: i64 = 0
+}
+
+/// A user. `password_hash` is `$argon2id$...` for bloodpress passwords or a WordPress hash
+/// (`$P$...` phpass, `$wp$2y$...` bcrypt) carried over by the importer.
+@derive(sql.Row, Eq, Show)
+pub struct User {
+    pub id: i64 = 0
+    pub login: str
+    pub email: str = ""
+    pub display_name: str = ""
+    pub slug: str = ""
+    pub password_hash: str = ""
+    pub role: str = "subscriber"
+    pub registered_at: str = ""
+}
+
+/// One navigation menu entry. `url` is resolved at import time for custom links; for
+/// `object_kind` `post`/`page`/`category`/`post_tag`, render the object's permalink instead.
+@derive(sql.Row, Eq, Show)
+pub struct MenuItem {
+    pub id: i64 = 0
+    pub menu: str
+    pub parent_id: i64 = 0
+    pub position: i64 = 0
+    pub title: str = ""
+    pub url: str = ""
+    pub object_kind: str = "custom"
+    pub object_id: i64 = 0
+    pub target: str = ""
+    pub classes: str = ""
+}
+
+/// A logged-in admin session. Only the hash of the cookie token is stored.
+@derive(sql.Row, Eq, Show)
+pub struct Session {
+    pub token_hash: str
+    pub user_id: i64
+    pub created_at: str
+    pub expires_at: str
+}
+
+/// What `posts` and `count_posts` select. `None` filters drop out; `kind` and `status` always apply.
+@derive(Eq, Show)
+pub struct PostQuery {
+    pub kind: str = "post"
+    pub status: str = "publish"
+    pub term_id: Option<i64> = .None
+    pub author_id: Option<i64> = .None
+    pub parent_id: Option<i64> = .None
+    pub search: Option<str> = .None
+    pub exclude_ids: Vec<i64> = []
+    pub limit: i64 = 10
+    pub offset: i64 = 0
+}

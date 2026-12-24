@@ -1,0 +1,169 @@
+/// WordPress-compatible permalinks built from the `permalink_structure`, `category_base`,
+/// `tag_base` and `page_on_front` options. All results are site-relative paths starting with `/`.
+namespace bloodpress.core
+
+/// The category a post's `%category%` token uses: the `_bp_primary_category` meta when it names
+/// a linked category, otherwise the linked category with the lowest ID (WordPress's rule).
+pub fn primary_category(post_id: i64) -> Option<Term> needs { sql.Db } fails { sql.Error } {
+    let cats = post_terms(post_id, "category")?
+    if cats.is_empty() { return .None }
+    if post_meta(post_id, "_bp_primary_category")? is .Some(raw) {
+        let wanted: i64 = std.num.parse_i64(raw) ?? 0
+        for c in cats {
+            if c.id == wanted { return .Some(c.clone()) }
+        }
+    }
+    let best: u64 = 0
+    for i in 1..cats.len() {
+        if cats[i].id < cats[best].id { best = i }
+    }
+    .Some(cats[best].clone())
+}
+
+/// Slugs from the root ancestor down to `t`, joined by `/` (`parent/child`). Stops after 32
+/// levels so a corrupt parent cycle cannot loop forever.
+pub fn term_path(t: Term) -> str needs { sql.Db } fails { sql.Error } {
+    let slugs: Vec<str> = [t.slug.clone()]
+    let parent = t.parent_id
+    let depth: u64 = 0
+    while parent != 0 && depth < 32 {
+        let .Some(p) = term(parent)? else { break }
+        slugs.push(p.slug.clone())
+        parent = p.parent_id
+        depth += 1
+    }
+    slugs.reverse()
+    std.text.join(slugs, "/")
+}
+
+/// Slugs from the root page down to `p`, joined by `/`, with the same 32-level guard.
+pub fn page_path(p: Post) -> str needs { sql.Db } fails { sql.Error } {
+    let slugs: Vec<str> = [p.slug.clone()]
+    let parent = p.parent_id
+    let depth: u64 = 0
+    while parent != 0 && depth < 32 {
+        let .Some(up) = post(parent)? else { break }
+        slugs.push(up.slug.clone())
+        parent = up.parent_id
+        depth += 1
+    }
+    slugs.reverse()
+    std.text.join(slugs, "/")
+}
+
+/// The public path of `p`: `/` for the static front page, the parent chain for pages, the
+/// expanded `permalink_structure` for posts and `/?attachment_id=N` for attachments.
+pub fn post_permalink(p: Post) -> str needs { sql.Db } fails { sql.Error } {
+    if p.kind == "page" {
+        let front: i64 = std.num.parse_i64(option_or("page_on_front", "0")?) ?? 0
+        if p.id == front { return "/" }
+        return "/${page_path(p)?}/"
+    }
+    if p.kind != "post" { return "/?p=${p.id}" }
+    let structure = option_or("permalink_structure", "/%postname%/")?
+    expand_structure(p, structure)?
+}
+
+/// `structure` with every WordPress rewrite tag replaced for post `p`.
+pub fn expand_structure(p: Post, structure: str) -> str needs { sql.Db } fails { sql.Error } {
+    let local: str = if is_datetime(p.published_local) { p.published_local.clone() } else { "0000-00-00 00:00:00" }
+    let out = structure.replace("%year%", local[0..4])
+        .replace("%monthnum%", local[5..7])
+        .replace("%day%", local[8..10])
+        .replace("%hour%", local[11..13])
+        .replace("%minute%", local[14..16])
+        .replace("%second%", local[17..19])
+        .replace("%post_id%", "${p.id}")
+        .replace("%postname%", p.slug)
+    if out.contains("%category%") {
+        let cat_path = if primary_category(p.id)? is .Some(c) { term_path(c)? } else { "uncategorized" }
+        out = out.replace("%category%", cat_path)
+    }
+    if out.contains("%author%") {
+        let author_slug = if user(p.author_id)? is .Some(u) { u.slug.clone() } else { "" }
+        out = out.replace("%author%", author_slug)
+    }
+    out
+}
+
+/// The archive path of `t`: `/<category_base|category>/<path>/`, `/<tag_base|tag>/<slug>/`,
+/// or `/<taxonomy>/<slug>/` for other taxonomies.
+pub fn term_permalink(t: Term) -> str needs { sql.Db } fails { sql.Error } {
+    if t.taxonomy == "category" {
+        let configured = trim_slashes(option_or("category_base", "category")?)
+        let base = if configured.is_empty() { "category" } else { configured }
+        return "/$base/${term_path(t)?}/"
+    }
+    if t.taxonomy == "post_tag" {
+        let configured = trim_slashes(option_or("tag_base", "tag")?)
+        let base = if configured.is_empty() { "tag" } else { configured }
+        return "/$base/${t.slug}/"
+    }
+    "/${t.taxonomy}/${t.slug}/"
+}
+
+pub fn author_permalink(u: User) -> str {
+    "/author/${u.slug}/"
+}
+
+/// `s` without leading or trailing `/`.
+pub fn trim_slashes(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && s.byte(start) == '/' { start += 1 }
+    while end > start && s.byte(end - 1) == '/' { end -= 1 }
+    s[start..end]
+}
+
+/// Whether `s` starts with an ASCII `YYYY-MM-DD HH:MM:SS` timestamp, so fixed slices are safe.
+pub fn is_datetime(s: str) -> bool {
+    if s.len() < 19 { return false }
+    for i in 0..19 {
+        let b = s.byte(i)
+        let ok = match i {
+            4 | 7 => b == '-',
+            10 => b == ' ' || b == 'T',
+            13 | 16 => b == ':',
+            _ => b >= '0' && b <= '9',
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// `text` percent-encoded the way WordPress stores slugs: every byte outside `A-Z a-z 0-9 - . _ ~`
+/// becomes lowercase `%xx`.
+pub fn encode_segment(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if is_unreserved(c) {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit(c >> 4))
+            out.push_byte(hex_digit(c & 15))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// `/search/<query>/` with the query encoded as one path segment.
+pub fn search_permalink(query: str) -> str {
+    "/search/${encode_segment(query)}/"
+}
+
+/// Page `page` of the archive at `base` (ending in `/`): `base` itself for page 1, then `base`
+/// + `page/<n>/`.
+pub fn paged_permalink(base: str, page: i64) -> str {
+    if page <= 1 { return base.clone() }
+    "${base}page/$page/"
+}
+
+priv fn is_unreserved(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~'
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + n - 10 }
+}

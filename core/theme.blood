@@ -1,0 +1,49 @@
+/// The contract between routing and themes: the router resolves a request into a `View`, and the
+/// provided `Theme` layer turns it into a full HTML document, reading anything else it needs
+/// (menus, sidebars, related posts) through the store.
+namespace bloodpress.core
+
+/// One page of posts plus the numbers a pager needs. `page` starts at 1.
+@derive(Eq, Show)
+pub struct Paged {
+    pub posts: Vec<Post> = []
+    pub page: i64 = 1
+    pub total_pages: i64 = 1
+    pub total: i64 = 0
+}
+
+/// What a request resolved to.
+@derive(Eq, Show)
+pub enum View {
+    /// The static front page (`show_on_front = page`).
+    Front { page: Post }
+    /// The latest posts (`show_on_front = posts`).
+    Home { paged: Paged }
+    Single { post: Post }
+    Page { page: Post }
+    Category { term: Term, paged: Paged }
+    Tag { term: Term, paged: Paged }
+    Author { author: User, paged: Paged }
+    Search { query: str, paged: Paged }
+    NotFound
+}
+
+/// Renders a `View` into a complete HTML document.
+pub service Theme default Theme.Plain {
+    fn render(view: View, ctx: PageContext) -> str fails { sql.Error };
+}
+
+/// A minimal theme for tests and as a fallback: a title and the raw body, no assets.
+pub layer Theme.Plain: Theme {
+    fn render(view: View, ctx: PageContext) -> str fails { sql.Error } {
+        let body: str = match view {
+            .Front { page } => page.content.clone(),
+            .Page { page } => page.content.clone(),
+            .Single { post } => post.content.clone(),
+            .NotFound => "<p>Not found</p>",
+            _ => "",
+        }
+        let title = escape_html(ctx.title)
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>$title</title></head><body><h1>$title</h1>$body</body></html>"
+    }
+}

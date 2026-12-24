@@ -1,0 +1,120 @@
+/// The bloodpress SQLite schema. Append new migrations; never edit an applied one.
+namespace bloodpress.core
+
+/// Every schema migration, in version order.
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: 1, name: "content", up: SCHEMA_V1 },
+        sql.Migration { version: 2, name: "meta_value_lookup", up: "CREATE INDEX post_meta_key_value ON post_meta(key, value)" },
+    ]
+}
+
+/// Applies pending migrations and returns how many ran.
+pub fn migrate() -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.migrate(migrations())?
+}
+
+/// Posts, pages, attachments and menu items share `posts`, keyed by their WordPress IDs so
+/// imported URLs and relations survive. Times are `YYYY-MM-DD HH:MM:SS`; `published_at` and
+/// `modified_at` are UTC, `published_local` is the site-local time WordPress shows.
+const SCHEMA_V1: str = """
+    CREATE TABLE posts (
+        id INTEGER PRIMARY KEY,
+        kind TEXT NOT NULL DEFAULT 'post',
+        status TEXT NOT NULL DEFAULT 'draft',
+        slug TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL DEFAULT '',
+        content TEXT NOT NULL DEFAULT '',
+        excerpt TEXT NOT NULL DEFAULT '',
+        author_id INTEGER NOT NULL DEFAULT 0,
+        parent_id INTEGER NOT NULL DEFAULT 0,
+        menu_order INTEGER NOT NULL DEFAULT 0,
+        mime_type TEXT NOT NULL DEFAULT '',
+        guid TEXT NOT NULL DEFAULT '',
+        published_at TEXT NOT NULL DEFAULT '',
+        published_local TEXT NOT NULL DEFAULT '',
+        modified_at TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX posts_kind_status_date ON posts(kind, status, published_at);
+    CREATE INDEX posts_slug ON posts(slug);
+    CREATE INDEX posts_parent ON posts(parent_id);
+    CREATE INDEX posts_author ON posts(author_id);
+    CREATE TABLE post_meta (
+        id INTEGER PRIMARY KEY,
+        post_id INTEGER NOT NULL,
+        key TEXT NOT NULL,
+        value TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX post_meta_post_key ON post_meta(post_id, key);
+    CREATE TABLE terms (
+        id INTEGER PRIMARY KEY,
+        taxonomy TEXT NOT NULL,
+        slug TEXT NOT NULL,
+        name TEXT NOT NULL DEFAULT '',
+        description TEXT NOT NULL DEFAULT '',
+        parent_id INTEGER NOT NULL DEFAULT 0,
+        count INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE UNIQUE INDEX terms_taxonomy_slug ON terms(taxonomy, slug);
+    CREATE TABLE term_meta (
+        id INTEGER PRIMARY KEY,
+        term_id INTEGER NOT NULL,
+        key TEXT NOT NULL,
+        value TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX term_meta_term_key ON term_meta(term_id, key);
+    CREATE TABLE post_terms (
+        post_id INTEGER NOT NULL,
+        term_id INTEGER NOT NULL,
+        position INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (post_id, term_id)
+    );
+    CREATE INDEX post_terms_term ON post_terms(term_id, post_id);
+    CREATE TABLE users (
+        id INTEGER PRIMARY KEY,
+        login TEXT NOT NULL,
+        email TEXT NOT NULL DEFAULT '',
+        display_name TEXT NOT NULL DEFAULT '',
+        slug TEXT NOT NULL DEFAULT '',
+        password_hash TEXT NOT NULL DEFAULT '',
+        role TEXT NOT NULL DEFAULT 'subscriber',
+        registered_at TEXT NOT NULL DEFAULT ''
+    );
+    CREATE UNIQUE INDEX users_login ON users(login);
+    CREATE INDEX users_slug ON users(slug);
+    CREATE TABLE user_meta (
+        id INTEGER PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        key TEXT NOT NULL,
+        value TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX user_meta_user_key ON user_meta(user_id, key);
+    CREATE TABLE options (
+        name TEXT PRIMARY KEY,
+        value TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE menu_items (
+        id INTEGER PRIMARY KEY,
+        menu TEXT NOT NULL,
+        parent_id INTEGER NOT NULL DEFAULT 0,
+        position INTEGER NOT NULL DEFAULT 0,
+        title TEXT NOT NULL DEFAULT '',
+        url TEXT NOT NULL DEFAULT '',
+        object_kind TEXT NOT NULL DEFAULT 'custom',
+        object_id INTEGER NOT NULL DEFAULT 0,
+        target TEXT NOT NULL DEFAULT '',
+        classes TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX menu_items_menu ON menu_items(menu, position);
+    CREATE TABLE menu_locations (
+        location TEXT PRIMARY KEY,
+        menu TEXT NOT NULL
+    );
+    CREATE TABLE sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+    );
+    CREATE INDEX sessions_user ON sessions(user_id)
+    """

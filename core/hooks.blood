@@ -1,0 +1,68 @@
+/// Plugin hooks. A theme calls these services while rendering; the default layers do nothing.
+/// A plugin is a forwarding layer that calls the outer service and adds to its result, e.g.
+/// `layer Seo.Head: bloodpress.core.HeadTags needs { bloodpress.core.HeadTags, sql.Db } { .. }`,
+/// and the program stacks plugins with `provide { Seo.Head, Analytics.Head } { .. }`.
+namespace bloodpress.core
+
+/// Which template a request rendered.
+@derive(Copy, Eq, Show)
+pub enum PageKind {
+    /// The static front page.
+    Front
+    /// The latest-posts listing at the site root.
+    Home
+    Single
+    Page
+    Category
+    Tag
+    Author
+    Search
+    NotFound
+}
+
+/// What hooks know about the page being rendered. `post_id`, `term_id` and `author_id` are 0
+/// when they do not apply.
+@derive(Eq, Show)
+pub struct PageContext {
+    pub kind: PageKind
+    pub path: str
+    pub title: str = ""
+    pub post_id: i64 = 0
+    pub term_id: i64 = 0
+    pub author_id: i64 = 0
+    pub page: i64 = 1
+}
+
+/// Extra HTML for `<head>`: meta tags, canonical links, structured data.
+pub service HeadTags default HeadTags.Base {
+    fn head(ctx: PageContext) -> str fails { sql.Error };
+}
+
+pub layer HeadTags.Base: HeadTags {
+    fn head(ctx: PageContext) -> str fails { sql.Error } { "" }
+}
+
+/// Rewrites a post's rendered body before the theme prints it.
+pub service ContentFilter default ContentFilter.Base {
+    fn content(post: Post, html: str) -> str fails { sql.Error };
+}
+
+pub layer ContentFilter.Base: ContentFilter {
+    fn content(post: Post, html: str) -> str fails { sql.Error } { html.clone() }
+}
+
+/// A redirect a plugin wants served instead of the matched page.
+@derive(Eq, Show)
+pub struct Redirect {
+    pub to: str
+    pub status: u16 = 301
+}
+
+/// Looks up a redirect for a request path before routing.
+pub service Redirects default Redirects.Base {
+    fn lookup(path: str) -> Option<Redirect> fails { sql.Error };
+}
+
+pub layer Redirects.Base: Redirects {
+    fn lookup(path: str) -> Option<Redirect> fails { sql.Error } { .None }
+}

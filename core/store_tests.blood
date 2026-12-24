@@ -1,0 +1,114 @@
+namespace bloodpress.core
+
+priv fn published(id: i64, slug: str, at: str) -> Post {
+    Post { id, kind: "post", status: "publish", slug: slug.clone(), title: "Title $slug", content: "<p>$slug body</p>", published_at: at.clone() }
+}
+
+test "posts round-trip and list newest first" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        assert migrate()? == 2
+        assert save_post(published(10, "older", "2026-01-01 10:00:00"))? == 10
+        assert save_post(published(20, "newer", "2026-02-01 10:00:00"))? == 20
+        let draft = Post { title: "Draft", ..published(0, "draft", "2026-03-01 10:00:00") }
+        let draft_id = save_post(Post { status: "draft", ..draft })?
+        assert draft_id == 21
+        let listed = posts(PostQuery {})?
+        assert listed.len() == 2
+        assert listed[0].slug == "newer" && listed[1].slug == "older"
+        assert count_posts(PostQuery { status: ANY_STATUS })? == 3
+        assert post_by_slug("post", "older")? is .Some(p) && p.id == 10
+        assert post_by_slug("post", "draft")? is .None
+    }
+}
+
+test "saving an existing id replaces the row" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate()?
+        let _ = save_post(published(5, "first", "2026-01-01 10:00:00"))?
+        let _ = save_post(Post { title: "Renamed", ..published(5, "first", "2026-01-01 10:00:00") })?
+        assert post(5)? is .Some(p) && p.title == "Renamed"
+        assert count_posts(PostQuery {})? == 1
+    }
+}
+
+test "terms filter posts and keep link order" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate()?
+        let _ = save_post(published(1, "a", "2026-01-01 10:00:00"))?
+        let _ = save_post(published(2, "b", "2026-01-02 10:00:00"))?
+        let news = save_term(Term { taxonomy: "category", slug: "news", name: "News" })?
+        let stars = save_term(Term { taxonomy: "category", slug: "stars", name: "Stars" })?
+        set_post_terms(1, "category", [stars, news])?
+        set_post_terms(2, "category", [news])?
+        recount_terms()?
+        assert term_by_slug("category", "news")? is .Some(t) && t.count == 2
+        let linked = post_terms(1, "category")?
+        assert linked.len() == 2 && linked[0].slug == "stars"
+        assert count_posts(PostQuery { term_id: .Some(stars) })? == 1
+    }
+}
+
+test "search escapes LIKE wildcards" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate()?
+        let _ = save_post(published(1, "plain", "2026-01-01 10:00:00"))?
+        let _ = save_post(Post { title: "100% real", ..published(2, "pct", "2026-01-02 10:00:00") })?
+        assert like_pattern("50%_off") == "%50\\%\\_off%"
+        assert count_posts(PostQuery { search: .Some("100%") })? == 1
+        assert count_posts(PostQuery { search: .Some("%") })? == 1
+        assert count_posts(PostQuery { search: .Some("body") })? == 2
+    }
+}
+
+test "meta, options and sessions" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate()?
+        add_post_meta(1, "k", "one")?
+        add_post_meta(1, "k", "two")?
+        assert post_meta(1, "k")? == .Some("one")
+        assert all_post_meta(1)?.len() == 2
+        set_post_meta(1, "k", "only")?
+        assert all_post_meta(1)?.len() == 1 && post_meta(1, "k")? == .Some("only")
+        set_option("blogname", "Aurora")?
+        set_option("blogname", "Aurora!")?
+        assert option("blogname")? == .Some("Aurora!")
+        assert option_or("missing", "fallback")? == "fallback"
+        create_session(Session { token_hash: "h", user_id: 7, created_at: "2026-01-01 00:00:00", expires_at: "2026-01-02 00:00:00" })?
+        assert live_session("h", "2026-01-01 12:00:00")? is .Some(s) && s.user_id == 7
+        assert live_session("h", "2026-01-03 00:00:00")? is .None
+    }
+}
+
+test "deleting a term re-parents children and drops its links" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate()?
+        let root = save_term(Term { taxonomy: "category", slug: "root" })?
+        let mid = save_term(Term { taxonomy: "category", slug: "mid", parent_id: root })?
+        let leaf = save_term(Term { taxonomy: "category", slug: "leaf", parent_id: mid })?
+        set_post_terms(1, "category", [mid])?
+        set_term_meta(mid, "k", "v")?
+        delete_term(mid)?
+        assert term(mid)? is .None
+        assert term(leaf)? is .Some(t) && t.parent_id == root
+        assert post_terms(1, "category")?.is_empty()
+        assert term_meta(mid, "k")? is .None
+        delete_term(9999)?
+    }
+}
+
+test "writes work on a file database with read replicas" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bp-store")?
+        defer dir.close_quiet()
+        let path = dir.join("site.sqlite")?
+        provide { sql.sqlite.Open(path, readers: 2) } {
+            let _ = migrate()?
+            let id = save_post(Post { kind: "post", status: "publish", slug: "replica", published_at: "2026-01-01 00:00:00" })?
+            assert id > 0
+            assert save_term(Term { taxonomy: "category", slug: "news" })? > 0
+            assert save_user(User { login: "ada" })? > 0
+            assert save_menu_item(MenuItem { menu: "main" })? > 0
+            assert post(id)? is .Some(p) && p.slug == "replica"
+        }
+    }
+}

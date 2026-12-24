@@ -1,0 +1,392 @@
+/// Typed reads and writes over the bloodpress schema. Every function needs `sql.Db`, so callers
+/// pick the database by providing `sql.sqlite.Open(path, .{})` or `sql.sqlite.Memory`.
+namespace bloodpress.core
+
+const POST_COLS: str = "id, kind, status, slug, title, content, excerpt, author_id, parent_id, menu_order, mime_type, guid, published_at, published_local, modified_at"
+const TERM_COLS: str = "id, taxonomy, slug, name, description, parent_id, count"
+const USER_COLS: str = "id, login, email, display_name, slug, password_hash, role, registered_at"
+const MENU_COLS: str = "id, menu, parent_id, position, title, url, object_kind, object_id, target, classes"
+
+/// The row a `RETURNING id` write yields. Writes go through `returning_*`, never `scalar`: with
+/// read replicas enabled, `sql.sqlite` routes plain queries to read-only connections.
+@derive(sql.Row, Copy)
+priv struct InsertedId {
+    priv id: i64
+}
+
+/// `PostQuery.status` value that matches every status except `trash`.
+pub const ANY_STATUS: str = "any"
+
+pub fn post(id: i64) -> Option<Post> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(POST_COLS)} FROM posts WHERE id = $id".query_opt<Post>()?
+}
+
+/// The newest published entry of `kind` with `slug`.
+pub fn post_by_slug(kind: str, slug: str) -> Option<Post> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(POST_COLS)} FROM posts WHERE kind = $kind AND slug = $slug AND status = 'publish' ORDER BY published_at DESC LIMIT 1".query_opt<Post>()?
+}
+
+/// Entries matching `q`, newest first.
+pub fn posts(q: PostQuery) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
+    let filter = post_filter(q)
+    let limit = q.limit
+    let offset = q.offset
+    sql"SELECT ${sql.frag(POST_COLS)} FROM posts $filter ORDER BY published_at DESC, id DESC LIMIT $limit OFFSET $offset".query_as<Post>()?
+}
+
+pub fn count_posts(q: PostQuery) -> i64 needs { sql.Db } fails { sql.Error } {
+    let filter = post_filter(q)
+    sql"SELECT count(*) FROM posts $filter".scalar<i64>()?
+}
+
+/// The published entry of `p`'s kind just before (`older`) or after `p` by publication time,
+/// ties broken by ID.
+pub fn adjacent_post(p: Post, older: bool) -> Option<Post> needs { sql.Db } fails { sql.Error } {
+    let kind = p.kind.clone()
+    let at = p.published_at.clone()
+    let id = p.id
+    if older {
+        return sql"SELECT ${sql.frag(POST_COLS)} FROM posts WHERE kind = $kind AND status = 'publish' AND (published_at < $at OR (published_at = $at AND id < $id)) ORDER BY published_at DESC, id DESC LIMIT 1".query_opt<Post>()?
+    }
+    sql"SELECT ${sql.frag(POST_COLS)} FROM posts WHERE kind = $kind AND status = 'publish' AND (published_at > $at OR (published_at = $at AND id > $id)) ORDER BY published_at ASC, id ASC LIMIT 1".query_opt<Post>()?
+}
+
+/// Entries with `ids`, in no particular order. Empty `ids` returns nothing without a query.
+pub fn posts_by_ids(ids: Vec<i64>) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
+    if ids.is_empty() { return [] }
+    sql"SELECT ${sql.frag(POST_COLS)} FROM posts WHERE id IN ${sql.list(ids)}".query_as<Post>()?
+}
+
+priv fn post_filter(q: PostQuery) -> sql.Query {
+    let kind = q.kind.clone()
+    let parts: Vec<sql.Query> = [sql"kind = $kind"]
+    if q.status == ANY_STATUS {
+        parts.push(sql"status <> 'trash'")
+    } else {
+        let status = q.status.clone()
+        parts.push(sql"status = $status")
+    }
+    if q.term_id is .Some(t) {
+        parts.push(sql"id IN (SELECT post_id FROM post_terms WHERE term_id = $t)")
+    }
+    if q.author_id is .Some(a) {
+        parts.push(sql"author_id = $a")
+    }
+    if q.parent_id is .Some(p) {
+        parts.push(sql"parent_id = $p")
+    }
+    if q.search is .Some(s) {
+        let pattern = like_pattern(s)
+        parts.push(sql"(title LIKE $pattern ESCAPE '\\' OR content LIKE $pattern ESCAPE '\\')")
+    }
+    if !q.exclude_ids.is_empty() {
+        parts.push(sql"id NOT IN ${sql.list(q.exclude_ids)}")
+    }
+    sql.where_all(parts)
+}
+
+/// `%text%` with LIKE wildcards in `text` escaped by `\`.
+pub fn like_pattern(text: str) -> str {
+    let out: str = "%"
+    for c in text.chars() {
+        if c == '%' || c == '_' || c == '\\' { out.push("\\") }
+        std.text.push_char(mut out, c)
+    }
+    out.push("%")
+    out
+}
+
+/// Inserts `p` (a new ID when `p.id == 0`) or replaces the row with `p.id`; returns the ID.
+pub fn save_post(p: Post) -> i64 needs { sql.Db } fails { sql.Error } {
+    let kind = p.kind.clone()
+    let status = p.status.clone()
+    let slug = p.slug.clone()
+    let title = p.title.clone()
+    let content = p.content.clone()
+    let excerpt = p.excerpt.clone()
+    let author_id = p.author_id
+    let parent_id = p.parent_id
+    let menu_order = p.menu_order
+    let mime_type = p.mime_type.clone()
+    let guid = p.guid.clone()
+    let published_at = p.published_at.clone()
+    let published_local = p.published_local.clone()
+    let modified_at = p.modified_at.clone()
+    let values = sql"$kind, $status, $slug, $title, $content, $excerpt, $author_id, $parent_id, $menu_order, $mime_type, $guid, $published_at, $published_local, $modified_at"
+    let cols = sql.frag("kind, status, slug, title, content, excerpt, author_id, parent_id, menu_order, mime_type, guid, published_at, published_local, modified_at")
+    if p.id == 0 {
+        return sql"INSERT INTO posts ($cols) VALUES ($values) RETURNING id".returning_one<InsertedId>()?.id
+    }
+    let id = p.id
+    sql"""
+        INSERT INTO posts (id, $cols) VALUES ($id, $values)
+        ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, status = excluded.status, slug = excluded.slug,
+            title = excluded.title, content = excluded.content, excerpt = excluded.excerpt,
+            author_id = excluded.author_id, parent_id = excluded.parent_id, menu_order = excluded.menu_order,
+            mime_type = excluded.mime_type, guid = excluded.guid, published_at = excluded.published_at,
+            published_local = excluded.published_local, modified_at = excluded.modified_at
+        RETURNING id
+        """.returning_one<InsertedId>()?.id
+}
+
+/// Deletes the post with `id` together with its meta and term links.
+pub fn delete_post(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM post_meta WHERE post_id = $id".exec()?
+    let _ = sql"DELETE FROM post_terms WHERE post_id = $id".exec()?
+    let _ = sql"DELETE FROM posts WHERE id = $id".exec()?
+}
+
+/// The first value of `key` on post `post_id`.
+pub fn post_meta(post_id: i64, key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT value FROM post_meta WHERE post_id = $post_id AND key = $key ORDER BY id LIMIT 1".scalar_opt<str>()?
+}
+
+/// Every meta pair on post `post_id`, in insertion order.
+pub fn all_post_meta(post_id: i64) -> Vec<Meta> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT key, value FROM post_meta WHERE post_id = $post_id ORDER BY id".query_as<Meta>()?
+}
+
+/// Replaces every value of `key` on post `post_id` with `value`.
+pub fn set_post_meta(post_id: i64, key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM post_meta WHERE post_id = $post_id AND key = $key".exec()?
+    add_post_meta(post_id, key, value)?
+}
+
+/// Adds one more value of `key` on post `post_id`, keeping existing ones.
+pub fn add_post_meta(post_id: i64, key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO post_meta (post_id, key, value) VALUES ($post_id, $key, $value)".exec()?
+}
+
+pub fn delete_post_meta(post_id: i64, key: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM post_meta WHERE post_id = $post_id AND key = $key".exec()?
+}
+
+pub fn term(id: i64) -> Option<Term> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(TERM_COLS)} FROM terms WHERE id = $id".query_opt<Term>()?
+}
+
+pub fn term_by_slug(taxonomy: str, slug: str) -> Option<Term> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(TERM_COLS)} FROM terms WHERE taxonomy = $taxonomy AND slug = $slug".query_opt<Term>()?
+}
+
+/// Every term of `taxonomy`, by name.
+pub fn terms(taxonomy: str) -> Vec<Term> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(TERM_COLS)} FROM terms WHERE taxonomy = $taxonomy ORDER BY name".query_as<Term>()?
+}
+
+/// The `taxonomy` terms linked to post `post_id`, in link order.
+pub fn post_terms(post_id: i64, taxonomy: str) -> Vec<Term> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT t.id, t.taxonomy, t.slug, t.name, t.description, t.parent_id, t.count
+        FROM terms t JOIN post_terms pt ON pt.term_id = t.id
+        WHERE pt.post_id = $post_id AND t.taxonomy = $taxonomy
+        ORDER BY pt.position, t.id
+        """.query_as<Term>()?
+}
+
+/// Replaces post `post_id`'s `taxonomy` links with `term_ids`, keeping their order.
+pub fn set_post_terms(post_id: i64, taxonomy: str, term_ids: Vec<i64>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM post_terms WHERE post_id = $post_id AND term_id IN (SELECT id FROM terms WHERE taxonomy = $taxonomy)".exec()?
+    for i in 0..term_ids.len() {
+        let term_id = term_ids[i]
+        let position = i.to_i64()
+        let _ = sql"INSERT OR IGNORE INTO post_terms (post_id, term_id, position) VALUES ($post_id, $term_id, $position)".exec()?
+    }
+}
+
+/// Links post `post_id` to term `term_id` at `position` unless already linked; true when it was new.
+pub fn link_post_term(post_id: i64, term_id: i64, position: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"INSERT OR IGNORE INTO post_terms (post_id, term_id, position) VALUES ($post_id, $term_id, $position)".exec()? > 0
+}
+
+/// Inserts `t` (a new ID when `t.id == 0`) or replaces the row with `t.id`; returns the ID.
+pub fn save_term(t: Term) -> i64 needs { sql.Db } fails { sql.Error } {
+    let taxonomy = t.taxonomy.clone()
+    let slug = t.slug.clone()
+    let name = t.name.clone()
+    let description = t.description.clone()
+    let parent_id = t.parent_id
+    let count = t.count
+    if t.id == 0 {
+        return sql"INSERT INTO terms (taxonomy, slug, name, description, parent_id, count) VALUES ($taxonomy, $slug, $name, $description, $parent_id, $count) RETURNING id".returning_one<InsertedId>()?.id
+    }
+    let id = t.id
+    sql"""
+        INSERT INTO terms (id, taxonomy, slug, name, description, parent_id, count)
+        VALUES ($id, $taxonomy, $slug, $name, $description, $parent_id, $count)
+        ON CONFLICT(id) DO UPDATE SET taxonomy = excluded.taxonomy, slug = excluded.slug, name = excluded.name,
+            description = excluded.description, parent_id = excluded.parent_id, count = excluded.count
+        RETURNING id
+        """.returning_one<InsertedId>()?.id
+}
+
+/// Deletes term `id`; its children move up to its parent and its post links and meta go with it.
+pub fn delete_term(id: i64) needs { sql.Db } fails { sql.Error } {
+    let .Some(t) = term(id)? else { return }
+    let parent = t.parent_id
+    let taxonomy = t.taxonomy.clone()
+    let _ = sql"UPDATE terms SET parent_id = $parent WHERE parent_id = $id AND taxonomy = $taxonomy".exec()?
+    let _ = sql"DELETE FROM post_terms WHERE term_id = $id".exec()?
+    let _ = sql"DELETE FROM term_meta WHERE term_id = $id".exec()?
+    let _ = sql"DELETE FROM terms WHERE id = $id".exec()?
+}
+
+/// Recomputes every term's `count` from its published linked posts.
+pub fn recount_terms() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+        UPDATE terms SET count = (
+            SELECT count(*) FROM post_terms pt JOIN posts p ON p.id = pt.post_id
+            WHERE pt.term_id = terms.id AND p.status = 'publish'
+        )
+        """.exec()?
+}
+
+pub fn term_meta(term_id: i64, key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT value FROM term_meta WHERE term_id = $term_id AND key = $key ORDER BY id LIMIT 1".scalar_opt<str>()?
+}
+
+/// Adds one more value of `key` on term `term_id`, keeping existing ones.
+pub fn add_term_meta(term_id: i64, key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO term_meta (term_id, key, value) VALUES ($term_id, $key, $value)".exec()?
+}
+
+pub fn set_term_meta(term_id: i64, key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM term_meta WHERE term_id = $term_id AND key = $key".exec()?
+    let _ = sql"INSERT INTO term_meta (term_id, key, value) VALUES ($term_id, $key, $value)".exec()?
+}
+
+pub fn user(id: i64) -> Option<User> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(USER_COLS)} FROM users WHERE id = $id".query_opt<User>()?
+}
+
+pub fn user_by_login(login: str) -> Option<User> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(USER_COLS)} FROM users WHERE login = $login".query_opt<User>()?
+}
+
+pub fn user_by_slug(slug: str) -> Option<User> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(USER_COLS)} FROM users WHERE slug = $slug".query_opt<User>()?
+}
+
+pub fn users() -> Vec<User> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(USER_COLS)} FROM users ORDER BY display_name".query_as<User>()?
+}
+
+/// Inserts `u` (a new ID when `u.id == 0`) or replaces the row with `u.id`; returns the ID.
+pub fn save_user(u: User) -> i64 needs { sql.Db } fails { sql.Error } {
+    let login = u.login.clone()
+    let email = u.email.clone()
+    let display_name = u.display_name.clone()
+    let slug = u.slug.clone()
+    let password_hash = u.password_hash.clone()
+    let role = u.role.clone()
+    let registered_at = u.registered_at.clone()
+    if u.id == 0 {
+        return sql"INSERT INTO users (login, email, display_name, slug, password_hash, role, registered_at) VALUES ($login, $email, $display_name, $slug, $password_hash, $role, $registered_at) RETURNING id".returning_one<InsertedId>()?.id
+    }
+    let id = u.id
+    sql"""
+        INSERT INTO users (id, login, email, display_name, slug, password_hash, role, registered_at)
+        VALUES ($id, $login, $email, $display_name, $slug, $password_hash, $role, $registered_at)
+        ON CONFLICT(id) DO UPDATE SET login = excluded.login, email = excluded.email,
+            display_name = excluded.display_name, slug = excluded.slug, password_hash = excluded.password_hash,
+            role = excluded.role, registered_at = excluded.registered_at
+        RETURNING id
+        """.returning_one<InsertedId>()?.id
+}
+
+pub fn user_meta(user_id: i64, key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT value FROM user_meta WHERE user_id = $user_id AND key = $key ORDER BY id LIMIT 1".scalar_opt<str>()?
+}
+
+/// Adds one more value of `key` on user `user_id`, keeping existing ones.
+pub fn add_user_meta(user_id: i64, key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO user_meta (user_id, key, value) VALUES ($user_id, $key, $value)".exec()?
+}
+
+pub fn set_user_meta(user_id: i64, key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM user_meta WHERE user_id = $user_id AND key = $key".exec()?
+    let _ = sql"INSERT INTO user_meta (user_id, key, value) VALUES ($user_id, $key, $value)".exec()?
+}
+
+pub fn option(name: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT value FROM options WHERE name = $name".scalar_opt<str>()?
+}
+
+/// `option(name)`, or `fallback` when it is unset or empty.
+pub fn option_or(name: str, fallback: str) -> str needs { sql.Db } fails { sql.Error } {
+    let .Some(v) = option(name)? else { return fallback.clone() }
+    if v.is_empty() { fallback.clone() } else { v }
+}
+
+pub fn set_option(name: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO options (name, value) VALUES ($name, $value) ON CONFLICT(name) DO UPDATE SET value = excluded.value".exec()?
+}
+
+/// The items of the menu assigned to theme `location`, by position.
+pub fn menu_at(location: str) -> Vec<MenuItem> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT m.id, m.menu, m.parent_id, m.position, m.title, m.url, m.object_kind, m.object_id, m.target, m.classes
+        FROM menu_items m JOIN menu_locations l ON l.menu = m.menu
+        WHERE l.location = $location
+        ORDER BY m.position, m.id
+        """.query_as<MenuItem>()?
+}
+
+/// The items of menu `menu`, by position.
+pub fn menu_items(menu: str) -> Vec<MenuItem> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(MENU_COLS)} FROM menu_items WHERE menu = $menu ORDER BY position, id".query_as<MenuItem>()?
+}
+
+pub fn save_menu_item(m: MenuItem) -> i64 needs { sql.Db } fails { sql.Error } {
+    let menu = m.menu.clone()
+    let parent_id = m.parent_id
+    let position = m.position
+    let title = m.title.clone()
+    let url = m.url.clone()
+    let object_kind = m.object_kind.clone()
+    let object_id = m.object_id
+    let target = m.target.clone()
+    let classes = m.classes.clone()
+    if m.id == 0 {
+        return sql"INSERT INTO menu_items (menu, parent_id, position, title, url, object_kind, object_id, target, classes) VALUES ($menu, $parent_id, $position, $title, $url, $object_kind, $object_id, $target, $classes) RETURNING id".returning_one<InsertedId>()?.id
+    }
+    let id = m.id
+    sql"""
+        INSERT INTO menu_items (id, menu, parent_id, position, title, url, object_kind, object_id, target, classes)
+        VALUES ($id, $menu, $parent_id, $position, $title, $url, $object_kind, $object_id, $target, $classes)
+        ON CONFLICT(id) DO UPDATE SET menu = excluded.menu, parent_id = excluded.parent_id, position = excluded.position,
+            title = excluded.title, url = excluded.url, object_kind = excluded.object_kind,
+            object_id = excluded.object_id, target = excluded.target, classes = excluded.classes
+        RETURNING id
+        """.returning_one<InsertedId>()?.id
+}
+
+pub fn set_menu_location(location: str, menu: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO menu_locations (location, menu) VALUES ($location, $menu) ON CONFLICT(location) DO UPDATE SET menu = excluded.menu".exec()?
+}
+
+pub fn create_session(s: Session) needs { sql.Db } fails { sql.Error } {
+    let token_hash = s.token_hash.clone()
+    let user_id = s.user_id
+    let created_at = s.created_at.clone()
+    let expires_at = s.expires_at.clone()
+    let _ = sql"INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ($token_hash, $user_id, $created_at, $expires_at)".exec()?
+}
+
+/// The session for `token_hash` if it has not expired at UTC time `now`.
+pub fn live_session(token_hash: str, now: str) -> Option<Session> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT token_hash, user_id, created_at, expires_at FROM sessions WHERE token_hash = $token_hash AND expires_at > $now".query_opt<Session>()?
+}
+
+pub fn delete_session(token_hash: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM sessions WHERE token_hash = $token_hash".exec()?
+}
+
+/// Ends every session of `user_id`, e.g. after a password change or a role removal.
+pub fn delete_user_sessions(user_id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM sessions WHERE user_id = $user_id".exec()?
+}
+
+pub fn purge_sessions(now: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM sessions WHERE expires_at <= $now".exec()?
+}
