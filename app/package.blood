@@ -1,0 +1,11 @@
+/// The `bloodpress` binary with the default theme.
+Package {
+    name: "bloodpress"
+    entry: "bloodpress.main"
+    deps: [
+        Dep { name: "bloodpress.core", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bloodpress.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "bloodpress.theme.default", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

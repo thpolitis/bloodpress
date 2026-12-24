@@ -1,0 +1,26 @@
+/// `bloodpress serve --db PATH` with the default theme; see `bloodpress --help`. This `main` is
+/// the composition root: add plugin layers to the inner `provide` to enable them.
+namespace bloodpress
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let defaults = bloodpress.server.Defaults {}
+        match bloodpress.server.start(defaults) {
+            .Done(code) => code,
+            .Serve(opts) => try {
+                provide { sql.sqlite.Open(opts.db, readers: bloodpress.server.DB_READERS) } {
+                    provide {
+                        bloodpress.core.HeadTags.Base,
+                        bloodpress.core.ContentFilter.Base,
+                        bloodpress.core.Redirects.Base,
+                        bloodpress.theme.default.DefaultTheme,
+                    } {
+                        bloodpress.server.serve(defaults, opts)
+                    }
+                }
+            } catch {
+                err => bloodpress.server.database_failed(defaults, opts.db, std.text.show(err)),
+            },
+        }
+    }
+}
