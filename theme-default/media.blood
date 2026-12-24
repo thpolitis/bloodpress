@@ -1,0 +1,184 @@
+/// Featured images: `_thumbnail_id` → attachment → `_wp_attached_file`, with a responsive
+/// `srcset` built from the `_wp_attachment_metadata` JSON and alt text from
+/// `_wp_attachment_image_alt`.
+namespace bloodpress.theme.default
+
+/// WordPress's default uploads location, used when `bp_uploads_url` is unset.
+pub const DEFAULT_UPLOADS_URL: str = "/wp-content/uploads"
+
+/// Widths above this stay out of `srcset`, matching WordPress's `max_srcset_image_width`.
+const MAX_SRCSET_WIDTH: i64 = 2048
+
+/// The image size preferred for `src` when the metadata has it.
+const PREFERRED_SIZE: str = "large"
+
+/// An image ready to print. `src` and `srcset` are URLs (unescaped), `alt` is plain text;
+/// `width`/`height` are 0 when unknown.
+@derive(Eq, Show)
+pub struct Image {
+    pub src: str
+    pub srcset: str = ""
+    pub width: i64 = 0
+    pub height: i64 = 0
+    pub alt: str = ""
+}
+
+/// The stored fields of an image attachment: `_wp_attached_file` (relative to the uploads URL),
+/// the `_wp_attachment_metadata` JSON and the `_wp_attachment_image_alt` text.
+@derive(Eq, Show)
+pub struct AttachmentData {
+    pub file: str
+    pub metadata: str = ""
+    pub alt: str = ""
+}
+
+/// One entry of the metadata's `sizes` map.
+@derive(Eq, Show)
+priv struct ImageSize {
+    name: str
+    file: str
+    width: i64
+    height: i64
+}
+
+/// The parts of `_wp_attachment_metadata` the theme uses.
+@derive(Eq, Show)
+priv struct ImageMeta {
+    width: i64 = 0
+    height: i64 = 0
+    sizes: Vec<ImageSize> = []
+}
+
+/// The featured image of post `post_id`, if it names an existing image attachment.
+pub fn featured_image(post_id: i64, uploads_url: str) -> Option<Image> needs { sql.Db } fails { sql.Error } {
+    let .Some(raw_id) = bloodpress.core.post_meta(post_id, "_thumbnail_id")? else { return .None }
+    let attachment_id: i64 = std.num.parse_i64(raw_id.trim()) ?? 0
+    if attachment_id <= 0 { return .None }
+    attachment_image(attachment_id, uploads_url)?
+}
+
+/// Image attachment `attachment_id` as an `Image`, or `.None` when it is missing, not an
+/// image, or has no usable file.
+pub fn attachment_image(attachment_id: i64, uploads_url: str) -> Option<Image> needs { sql.Db } fails { sql.Error } {
+    let .Some(attachment) = bloodpress.core.post(attachment_id)? else { return .None }
+    if attachment.kind != "attachment" { return .None }
+    if !attachment.mime_type.is_empty() && !attachment.mime_type.starts_with("image/") { return .None }
+    let .Some(file) = bloodpress.core.post_meta(attachment_id, "_wp_attached_file")? else { return .None }
+    let metadata = bloodpress.core.post_meta(attachment_id, "_wp_attachment_metadata")? ?? ""
+    let alt = bloodpress.core.post_meta(attachment_id, "_wp_attachment_image_alt")? ?? ""
+    image_from_attachment(uploads_url, AttachmentData { file, metadata, alt })
+}
+
+/// The image for attachment `data` served under `uploads_url`. Unsafe file paths give `.None`;
+/// unreadable metadata gives an image without `srcset` or dimensions.
+pub fn image_from_attachment(uploads_url: str, data: AttachmentData) -> Option<Image> {
+    let relative = data.file.trim()
+    if !is_safe_relative_path(relative) { return .None }
+    let base = trim_trailing_slashes(uploads_url)
+    let dir_end = (relative.rfind("/") ?? std.u64.MAX)
+    let dir: str = if dir_end == std.u64.MAX { "" } else { relative[0..dir_end + 1] }
+    let full_url = "$base/${encode_path(relative)}"
+    let meta = read_image_meta(data.metadata) ?? ImageMeta {}
+    let image = Image { src: full_url.clone(), width: meta.width, height: meta.height, alt: data.alt.trim() }
+    if meta.width <= 0 || meta.height <= 0 { return .Some(image) }
+    let candidates: Vec<(str, i64)> = []
+    if meta.width <= MAX_SRCSET_WIDTH { candidates.push((full_url, meta.width)) }
+    for size in meta.sizes {
+        if !is_plain_file_name(size.file) || size.width <= 0 || size.height <= 0 || size.width > MAX_SRCSET_WIDTH { continue }
+        if !matches_ratio(meta.width, meta.height, size.width, size.height) { continue }
+        let url = "$base/${encode_path("$dir${size.file}")}"
+        if size.name == PREFERRED_SIZE {
+            image.src = url.clone()
+            image.width = size.width
+            image.height = size.height
+        }
+        if !has_width(candidates, size.width) { candidates.push((url, size.width)) }
+    }
+    if candidates.len() < 2 { return .Some(image) }
+    candidates.sort_by { a, b => a.1.cmp(b.1) }
+    let parts: Vec<str> = []
+    for c in candidates {
+        parts.push("${c.0} ${c.1}w")
+    }
+    image.srcset = std.text.join(parts, ", ")
+    .Some(image)
+}
+
+priv fn has_width(candidates: Vec<(str, i64)>, width: i64) -> bool {
+    for c in candidates {
+        if c.1 == width { return true }
+    }
+    false
+}
+
+/// Whether a `w`×`h` size is the full `full_w`×`full_h` image scaled (not cropped), within one
+/// pixel of rounding.
+priv fn matches_ratio(full_w: i64, full_h: i64, w: i64, h: i64) -> bool {
+    let expected_h = (full_h * w * 2 + full_w) / (full_w * 2)
+    let diff = expected_h - h
+    diff >= -1 && diff <= 1
+}
+
+/// A relative upload path: no scheme, no leading `/` or `\`, no `..` segment, no control bytes.
+priv fn is_safe_relative_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") || path.contains(":") { return false }
+    for i in 0..path.len() {
+        if path.byte(i) < ' ' || path.byte(i) == 127 { return false }
+    }
+    for segment in path.split("/") {
+        if segment == ".." || segment == "." { return false }
+    }
+    true
+}
+
+/// A bare file name as the metadata lists size files: safe and without directories.
+priv fn is_plain_file_name(name: str) -> bool {
+    is_safe_relative_path(name) && !name.contains("/")
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' { end -= 1 }
+    s[0..end]
+}
+
+/// An integer field that may be stored as a JSON number or a numeric string; 0 otherwise.
+priv fn json_int(c: std.json.Cursor, key: str) -> i64 {
+    if (c.opt_i64(key) ?? .None) is .Some(n) { return n }
+    if (c.opt_str(key) ?? .None) is .Some(text) { return std.num.parse_i64(text.trim()) ?? 0 }
+    0
+}
+
+priv fn read_image_meta(json: str) -> ImageMeta fails { std.json.Bad } {
+    let root = std.json.Cursor.new(json)
+    if root.kind()? != .Object { return ImageMeta {} }
+    let meta = ImageMeta { width: json_int(root, "width"), height: json_int(root, "height") }
+    let .Some(sizes) = root.opt_field("sizes")? else { return meta }
+    if sizes.kind()? != .Object { return meta }
+    let fields = sizes
+    while fields.next_field()? is .Some(field) {
+        let value = field.value
+        if value.kind()? != .Object { continue }
+        meta.sizes.push(ImageSize {
+            name: field.key_str()?,
+            file: value.str_or("file", "")?,
+            width: json_int(value, "width"),
+            height: json_int(value, "height"),
+        })
+    }
+    meta
+}
+
+/// An `<img>` element for `image`. `eager` marks the page's main image (no lazy loading, high
+/// fetch priority); everything else loads lazily.
+pub fn img_tag(image: Image, sizes: str, class: str, eager: bool) -> str {
+    let html: str = "<img class=\"${bloodpress.core.escape_html(class)}\" src=\"${bloodpress.core.escape_html(image.src)}\" alt=\"${bloodpress.core.escape_html(image.alt)}\""
+    if !image.srcset.is_empty() {
+        html.push(" srcset=\"${bloodpress.core.escape_html(image.srcset)}\" sizes=\"${bloodpress.core.escape_html(sizes)}\"")
+    }
+    if image.width > 0 && image.height > 0 {
+        html.push(" width=\"${image.width}\" height=\"${image.height}\"")
+    }
+    html.push(if eager { " fetchpriority=\"high\" decoding=\"async\">" } else { " loading=\"lazy\" decoding=\"async\">" })
+    html
+}

@@ -1,0 +1,292 @@
+namespace bloodpress.theme.default
+
+const XSS: str = "<script>alert(\"x\")</script>"
+
+/// Records the hooks the theme calls so tests can see where their output lands.
+priv layer ProbeHead: bloodpress.core.HeadTags {
+    fn head(ctx: bloodpress.core.PageContext) -> str fails { sql.Error } {
+        "<meta name=\"probe\" content=\"${bloodpress.core.escape_html(ctx.path)}\">"
+    }
+}
+
+priv layer ProbeFilter: bloodpress.core.ContentFilter {
+    fn content(post: bloodpress.core.Post, html: str) -> str fails { sql.Error } {
+        "<div class=\"filtered-${post.id}\">$html</div>"
+    }
+}
+
+/// A small site: an author, a category and a tag, three posts (the newest with a featured
+/// image), two pages and a static front page candidate.
+priv fn seed_site() needs { sql.Db } fails { sql.Error } {
+    let _ = bloodpress.core.migrate()?
+    bloodpress.core.set_option("blogname", "Field Notes")?
+    bloodpress.core.set_option("blogdescription", "Essays on small things")?
+    bloodpress.core.set_option("date_format", "j F Y")?
+    bloodpress.core.set_option("WPLANG", "en_GB")?
+    let _ = bloodpress.core.save_user(bloodpress.core.User { id: 1, login: "ada", display_name: "Ada Lovelace", slug: "ada" })?
+    bloodpress.core.set_user_meta(1, "description", "Writes about engines.")?
+    let _ = bloodpress.core.save_term(bloodpress.core.Term { id: 5, taxonomy: "category", slug: "essays", name: "Essays", description: "Long reads.\n\nSlowly." })?
+    let _ = bloodpress.core.save_term(bloodpress.core.Term { id: 6, taxonomy: "post_tag", slug: "summer", name: "Summer" })?
+    let _ = bloodpress.core.save_post(post(10, "first-light", "First light", "2026-04-01 08:00:00"))?
+    let _ = bloodpress.core.save_post(post(11, "second-wind", "Second wind", "2026-04-02 08:00:00"))?
+    let _ = bloodpress.core.save_post(bloodpress.core.Post { excerpt: "A hand-written summary.", content: "<!-- wp:paragraph -->\n<p>Block body</p>\n<!-- /wp:paragraph -->", ..post(12, "third-act", "Third act", "2026-04-03 08:00:00") })?
+    bloodpress.core.set_post_terms(11, "category", [5])?
+    bloodpress.core.set_post_terms(11, "post_tag", [6])?
+    let _ = bloodpress.core.save_post(bloodpress.core.Post { id: 70, kind: "attachment", status: "inherit", mime_type: "image/jpeg" })?
+    bloodpress.core.set_post_meta(70, "_wp_attached_file", "2026/04/wind.jpg")?
+    bloodpress.core.set_post_meta(70, "_wp_attachment_metadata", "{\"width\":1600,\"height\":900,\"sizes\":{\"medium\":{\"file\":\"wind-300x169.jpg\",\"width\":300,\"height\":169}}}")?
+    bloodpress.core.set_post_meta(70, "_wp_attachment_image_alt", "Wind over a field")?
+    bloodpress.core.set_post_meta(11, "_thumbnail_id", "70")?
+    let _ = bloodpress.core.save_post(bloodpress.core.Post { id: 50, kind: "page", status: "publish", slug: "about", title: "About", content: "We write.\n\nOften." })?
+    let _ = bloodpress.core.save_post(bloodpress.core.Post { id: 51, kind: "page", status: "publish", slug: "colophon", title: "Colophon", parent_id: 50 })?
+}
+
+priv fn post(id: i64, slug: str, title: str, at: str) -> bloodpress.core.Post {
+    bloodpress.core.Post { id, kind: "post", status: "publish", slug: slug.clone(), title: title.clone(), content: "Body of $slug\nwith a line.\n\nSecond paragraph of $slug.", author_id: 1, published_at: at.clone(), published_local: at.clone() }
+}
+
+priv fn context(kind: bloodpress.core.PageKind, path: str, title: str) -> bloodpress.core.PageContext {
+    bloodpress.core.PageContext { kind, path: path.clone(), title: title.clone() }
+}
+
+priv fn paged(page: i64, total_pages: i64) -> bloodpress.core.Paged needs { sql.Db } fails { sql.Error } {
+    let posts = bloodpress.core.posts(bloodpress.core.PostQuery {})?
+    bloodpress.core.Paged { total: posts.len().to_i64(), posts, page, total_pages }
+}
+
+priv fn post_by_id(id: i64) -> bloodpress.core.Post needs { sql.Db } fails { sql.Error } {
+    bloodpress.core.post(id)? ?? bloodpress.core.Post {}
+}
+
+/// Checks the frame every page shares.
+priv fn check_document(html: str) {
+    assert html.starts_with("<!doctype html>\n<html lang=\"en-GB\">")
+    assert html.contains("<meta charset=\"utf-8\">")
+    assert html.contains("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
+    assert html.contains("<style>\n:root {")
+    assert html.contains("prefers-color-scheme: dark")
+    assert html.contains("<a class=\"skip-link\" href=\"#content\">Skip to content</a>")
+    assert html.contains("<a class=\"site-title\" href=\"/\" rel=\"home\">Field Notes</a>")
+    assert html.contains("<p class=\"site-tagline\">Essays on small things</p>")
+    assert html.contains("<main id=\"content\" class=\"site-main\" tabindex=\"-1\">")
+    assert html.contains("Powered by bloodpress")
+    assert html.ends_with("</body>\n</html>\n")
+}
+
+test "a single post renders title, byline, terms, image, content and neighbours" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, bloodpress.core.HeadTags.Base, bloodpress.core.ContentFilter.Base, DefaultTheme } {
+        seed_site()?
+        let html = bloodpress.core.Theme.render(.Single { post: post_by_id(11)? }, context(.Single, "/second-wind/", "Second wind"))?
+        check_document(html)
+        assert html.contains("<body class=\"view-single\">")
+        assert html.contains("<title>Second wind – Field Notes</title>")
+        assert html.contains("<link rel=\"canonical\" href=\"/second-wind/\">")
+        assert html.contains("<h1 class=\"entry-title\">Second wind</h1>")
+        assert html.contains("<a href=\"/category/essays/\" rel=\"category tag\">Essays</a>")
+        assert html.contains("By <a class=\"author\" href=\"/author/ada/\" rel=\"author\">Ada Lovelace</a>")
+        assert html.contains("<time datetime=\"2026-04-02T08:00:00+00:00\">2 April 2026</time>")
+        assert html.contains("<li><a href=\"/tag/summer/\" rel=\"tag\">Summer</a></li>")
+        assert html.contains("src=\"/wp-content/uploads/2026/04/wind.jpg\" alt=\"Wind over a field\" srcset=\"/wp-content/uploads/2026/04/wind-300x169.jpg 300w, /wp-content/uploads/2026/04/wind.jpg 1600w\"")
+        assert html.contains("fetchpriority=\"high\"")
+        assert html.contains("<p>Body of second-wind<br />\nwith a line.</p>\n<p>Second paragraph of second-wind.</p>")
+        assert html.contains("<a class=\"post-nav-prev\" href=\"/first-light/\" rel=\"prev\"><span class=\"post-nav-label\">Previous post</span><span class=\"post-nav-title\">First light</span></a>")
+        assert html.contains("<a class=\"post-nav-next\" href=\"/third-act/\" rel=\"next\">")
+    }
+}
+
+test "the oldest and newest posts link one way only" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, bloodpress.core.HeadTags.Base, bloodpress.core.ContentFilter.Base, DefaultTheme } {
+        seed_site()?
+        let oldest = bloodpress.core.Theme.render(.Single { post: post_by_id(10)? }, context(.Single, "/first-light/", "First light"))?
+        assert !oldest.contains("class=\"post-nav-prev\"") && oldest.contains("class=\"post-nav-next\"")
+        assert !oldest.contains("class=\"kicker entry-categories\"") && !oldest.contains("class=\"tag-list\"")
+        let newest = bloodpress.core.Theme.render(.Single { post: post_by_id(12)? }, context(.Single, "/third-act/", "Third act"))?
+        assert newest.contains("class=\"post-nav-prev\"") && !newest.contains("class=\"post-nav-next\"")
+        assert newest.contains("<div class=\"entry-content narrow\">\n<p>Block body</p>\n\n</div>")
+        assert !newest.contains("wp:paragraph")
+    }
+}
+
+test "hooks add head tags and filter content" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, ProbeHead, ProbeFilter, DefaultTheme } {
+        seed_site()?
+        let html = bloodpress.core.Theme.render(.Page { page: post_by_id(50)? }, context(.Page, "/about/", "About"))?
+        assert html.contains("<meta name=\"probe\" content=\"/about/\">\n</head>")
+        assert html.contains("<div class=\"filtered-50\"><p>We write.</p>\n<p>Often.</p>\n</div>")
+    }
+}
+
+test "pages and the static front page render their content" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, bloodpress.core.HeadTags.Base, bloodpress.core.ContentFilter.Base, DefaultTheme } {
+        seed_site()?
+        let page = bloodpress.core.Theme.render(.Page { page: post_by_id(50)? }, context(.Page, "/about/", "About"))?
+        check_document(page)
+        assert page.contains("<body class=\"view-page\">")
+        assert page.contains("<h1 class=\"entry-title\">About</h1>")
+        assert page.contains("<p>We write.</p>")
+        assert !page.contains("class=\"entry-meta\"")
+        let front = bloodpress.core.Theme.render(.Front { page: post_by_id(50)? }, context(.Front, "/", "Field Notes"))?
+        check_document(front)
+        assert front.contains("<body class=\"view-front\">")
+        assert front.contains("<title>Field Notes – Essays on small things</title>")
+    }
+}
+
+test "the header falls back to published pages with nested children" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, bloodpress.core.HeadTags.Base, bloodpress.core.ContentFilter.Base, DefaultTheme } {
+        seed_site()?
+        let html = bloodpress.core.Theme.render(.Page { page: post_by_id(51)? }, context(.Page, "/about/colophon/", "Colophon"))?
+        assert html.contains("<nav class=\"primary-nav\" aria-label=\"Primary\"><ul class=\"menu\"><li class=\"menu-item has-children current-ancestor\"><a href=\"/about/\">About</a><ul class=\"sub-menu\"><li class=\"menu-item\"><a href=\"/about/colophon/\" aria-current=\"page\">Colophon</a></li></ul></li></ul></nav>")
+        assert !html.contains("class=\"footer-nav\"")
+    }
+}
+
+test "the header and footer use assigned menus" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, bloodpress.core.HeadTags.Base, bloodpress.core.ContentFilter.Base, DefaultTheme } {
+        seed_site()?
+        bloodpress.core.set_menu_location("primary", "main")?
+        bloodpress.core.set_menu_location("footer", "small")?
+        let _ = bloodpress.core.save_menu_item(bloodpress.core.MenuItem { id: 1, menu: "main", position: 1, object_kind: "category", object_id: 5 })?
+        let _ = bloodpress.core.save_menu_item(bloodpress.core.MenuItem { id: 2, menu: "small", position: 1, title: "Feed", url: "/feed/" })?
+        let html = bloodpress.core.Theme.render(.NotFound, context(.NotFound, "/missing/", "Page not found"))?
+        assert html.contains("<nav class=\"primary-nav\" aria-label=\"Primary\"><ul class=\"menu\"><li class=\"menu-item\"><a href=\"/category/essays/\">Essays</a></li></ul></nav>")
+        assert html.contains("<nav class=\"footer-nav\" aria-label=\"Footer\"><ul class=\"menu\"><li class=\"menu-item\"><a href=\"/feed/\">Feed</a></li></ul></nav>")
+    }
+}
+
+test "the home listing shows cards, a featured lead and pagination" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, bloodpress.core.HeadTags.Base, bloodpress.core.ContentFilter.Base, DefaultTheme } {
+        seed_site()?
+        let html = bloodpress.core.Theme.render(.Home { paged: paged(1, 3)? }, context(.Front, "/", "Field Notes"))?
+        check_document(html)
+        assert html.contains("<body class=\"view-home\">")
+        assert html.contains("<h1 class=\"screen-reader-text\">Latest posts</h1>")
+        assert html.contains("<article class=\"card card-lead\">\n<div class=\"card-body\">\n<h2 class=\"card-title\"><a href=\"/third-act/\">Third act</a></h2>")
+        assert html.contains("<p class=\"card-excerpt\">A hand-written summary.</p>")
+        assert html.contains("<p class=\"card-excerpt\">Body of first-light with a line. Second paragraph of first-light.</p>")
+        assert html.contains("<a class=\"card-media\" href=\"/second-wind/\" tabindex=\"-1\" aria-hidden=\"true\"><img class=\"card-image\"")
+        assert html.contains("loading=\"lazy\"")
+        assert html.contains("<time datetime=\"2026-04-01T08:00:00+00:00\">1 April 2026</time>")
+        assert html.contains("<a class=\"page-link page-next\" rel=\"next\" href=\"/page/2/\">")
+        assert !html.contains("rel=\"prev\"")
+        let last = bloodpress.core.Theme.render(.Home { paged: paged(3, 3)? }, bloodpress.core.PageContext { page: 3, ..context(.Front, "/page/3/", "Field Notes") })?
+        assert last.contains("<title>Page 3 – Field Notes</title>")
+        assert last.contains("<a class=\"page-link page-prev\" rel=\"prev\" href=\"/page/2/\">")
+        assert !last.contains("rel=\"next\"")
+        assert !last.contains("class=\"card card-lead\"")
+        let single_page = bloodpress.core.Theme.render(.Home { paged: paged(1, 1)? }, context(.Front, "/", "Field Notes"))?
+        assert !single_page.contains("class=\"pagination\"")
+    }
+}
+
+test "category and tag archives show the term and paginate under its permalink" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, bloodpress.core.HeadTags.Base, bloodpress.core.ContentFilter.Base, DefaultTheme } {
+        seed_site()?
+        let category = bloodpress.core.term(5)? ?? bloodpress.core.Term { taxonomy: "", slug: "" }
+        let html = bloodpress.core.Theme.render(.Category { term: category, paged: paged(1, 2)? }, context(.Category, "/category/essays/", "Essays"))?
+        check_document(html)
+        assert html.contains("<body class=\"view-category\">")
+        assert html.contains("<p class=\"kicker\">Category</p>\n<h1 class=\"archive-title\">Essays</h1>")
+        assert html.contains("<div class=\"archive-description\"><p>Long reads.</p>\n<p>Slowly.</p>\n</div>")
+        assert html.contains("href=\"/category/essays/page/2/\"")
+        let tag = bloodpress.core.term(6)? ?? bloodpress.core.Term { taxonomy: "", slug: "" }
+        let tagged = bloodpress.core.Theme.render(.Tag { term: tag, paged: paged(2, 2)? }, context(.Tag, "/tag/summer/page/2/", "Summer"))?
+        assert tagged.contains("<body class=\"view-tag\">")
+        assert tagged.contains("<p class=\"kicker\">Tag</p>\n<h1 class=\"archive-title\">Summer</h1>")
+        assert tagged.contains("<a class=\"page-link page-prev\" rel=\"prev\" href=\"/tag/summer/\">")
+        assert !tagged.contains("class=\"archive-description\"")
+    }
+}
+
+test "author archives show the display name and bio" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, bloodpress.core.HeadTags.Base, bloodpress.core.ContentFilter.Base, DefaultTheme } {
+        seed_site()?
+        let author = bloodpress.core.user(1)? ?? bloodpress.core.User { login: "" }
+        let html = bloodpress.core.Theme.render(.Author { author, paged: paged(1, 2)? }, context(.Author, "/author/ada/", "Ada Lovelace"))?
+        check_document(html)
+        assert html.contains("<body class=\"view-author\">")
+        assert html.contains("<h1 class=\"archive-title\">Ada Lovelace</h1>")
+        assert html.contains("<p>Writes about engines.</p>")
+        assert html.contains("href=\"/author/ada/page/2/\"")
+    }
+}
+
+test "search results escape the query everywhere it appears" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, bloodpress.core.HeadTags.Base, bloodpress.core.ContentFilter.Base, DefaultTheme } {
+        seed_site()?
+        let html = bloodpress.core.Theme.render(.Search { query: XSS, paged: paged(1, 2)? }, context(.Search, "/search/x/", XSS))?
+        check_document(html)
+        assert !html.contains("<script>")
+        assert html.contains("<title>Search results for “&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;” – Field Notes</title>")
+        assert html.contains("<h1 class=\"archive-title\">&ldquo;&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;&rdquo;</h1>")
+        assert html.contains("value=\"&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;\"")
+        assert html.contains("href=\"/search/%3cscript%3ealert%28%22x%22%29%3c%2fscript%3e/page/2/\"")
+        assert html.contains("<p>3 results</p>")
+    }
+}
+
+test "an empty search offers the form again" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, bloodpress.core.HeadTags.Base, bloodpress.core.ContentFilter.Base, DefaultTheme } {
+        seed_site()?
+        let html = bloodpress.core.Theme.render(.Search { query: "nothing here", paged: bloodpress.core.Paged {} }, context(.Search, "/search/nothing%20here/", "nothing here"))?
+        assert html.contains("<p>0 results</p>")
+        assert html.contains("Nothing matched your search.")
+        assert html.contains("<form class=\"search-form\" role=\"search\" method=\"get\" action=\"/\">")
+        assert !html.contains("class=\"pagination\"")
+        assert !html.contains("class=\"card-list\"")
+    }
+}
+
+test "the not-found page explains and offers search" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, bloodpress.core.HeadTags.Base, bloodpress.core.ContentFilter.Base, DefaultTheme } {
+        seed_site()?
+        let html = bloodpress.core.Theme.render(.NotFound, context(.NotFound, "/missing/", "Page not found"))?
+        check_document(html)
+        assert html.contains("<body class=\"view-not-found\">")
+        assert html.contains("<title>Page not found – Field Notes</title>")
+        assert html.contains("<h1 class=\"archive-title\">Page not found</h1>")
+        assert html.contains("value=\"\"")
+    }
+}
+
+test "titles and names from the database are escaped" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, bloodpress.core.HeadTags.Base, bloodpress.core.ContentFilter.Base, DefaultTheme } {
+        seed_site()?
+        bloodpress.core.set_option("blogname", "Notes <i>&</i>")?
+        bloodpress.core.set_option("blogdescription", "\"quoted\"")?
+        let _ = bloodpress.core.save_user(bloodpress.core.User { id: 1, login: "ada", display_name: XSS, slug: "ada" })?
+        let _ = bloodpress.core.save_term(bloodpress.core.Term { id: 5, taxonomy: "category", slug: "essays", name: "<img src=x onerror=alert(1)>" })?
+        let _ = bloodpress.core.save_post(bloodpress.core.Post { title: XSS, ..post_by_id(11)? })?
+        let single = bloodpress.core.Theme.render(.Single { post: post_by_id(11)? }, context(.Single, "/second-wind/\"><script>", XSS))?
+        assert !single.contains("<script>")
+        assert !single.contains("<img src=x")
+        assert !single.contains("<i>&</i>")
+        assert single.contains("<a class=\"site-title\" href=\"/\" rel=\"home\">Notes &lt;i&gt;&amp;&lt;/i&gt;</a>")
+        assert single.contains("<p class=\"site-tagline\">&quot;quoted&quot;</p>")
+        assert single.contains("<link rel=\"canonical\" href=\"/second-wind/&quot;&gt;&lt;script&gt;\">")
+        assert single.contains("<h1 class=\"entry-title\">&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;</h1>")
+        assert single.contains("rel=\"category tag\">&lt;img src=x onerror=alert(1)&gt;</a>")
+        let listing = bloodpress.core.Theme.render(.Home { paged: paged(1, 1)? }, context(.Front, "/", ""))?
+        assert !listing.contains("<script>")
+        assert listing.contains("<title>Notes &lt;i&gt;&amp;&lt;/i&gt; – &quot;quoted&quot;</title>")
+    }
+}
+
+test "untitled posts and invalid dates degrade gracefully" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, bloodpress.core.HeadTags.Base, bloodpress.core.ContentFilter.Base, DefaultTheme } {
+        seed_site()?
+        let p = bloodpress.core.Post { title: "  ", published_local: "0000-00-00 00:00:00", author_id: 404, ..post_by_id(10)? }
+        let html = bloodpress.core.Theme.render(.Single { post: p }, context(.Single, "/first-light/", ""))?
+        assert html.contains("<h1 class=\"entry-title\">Untitled</h1>")
+        assert !html.contains("<time")
+        assert !html.contains("class=\"entry-meta\"")
+        assert html.contains("<title>Field Notes</title>")
+    }
+}
+
+test "html_lang maps WordPress locales" {
+    assert html_lang("en_US") == "en-US"
+    assert html_lang("el") == "el"
+    assert html_lang("") == "en"
+    assert html_lang("x\"><script>") == "en"
+}

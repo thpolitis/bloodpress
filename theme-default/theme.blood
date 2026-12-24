@@ -1,0 +1,323 @@
+/// The default theme: renders every `bloodpress.core.View` into a complete HTML5 document with
+/// an embedded stylesheet, reading site options, menus, terms, authors and images through core.
+namespace bloodpress.theme.default
+
+/// Words in a generated excerpt.
+const EXCERPT_WORDS: u64 = 40
+
+/// Upper bound on words printed from a hand-written excerpt.
+const MANUAL_EXCERPT_WORDS: u64 = 120
+
+/// Responsive `sizes` for the images the templates print, matching the stylesheet's layout.
+const SINGLE_IMAGE_SIZES: str = "(min-width: 76rem) 72rem, 100vw"
+const CARD_IMAGE_SIZES: str = "(min-width: 76rem) 22rem, (min-width: 40rem) 50vw, 100vw"
+const LEAD_IMAGE_SIZES: str = "(min-width: 76rem) 42rem, (min-width: 60rem) 60vw, 100vw"
+
+/// The bloodpress default theme.
+pub layer DefaultTheme: bloodpress.core.Theme needs { sql.Db, bloodpress.core.HeadTags, bloodpress.core.ContentFilter } {
+    fn render(view: bloodpress.core.View, ctx: bloodpress.core.PageContext) -> str fails { sql.Error } {
+        render_page(view, ctx)?
+    }
+}
+
+/// Site-wide settings read once per page.
+@derive(Eq, Show)
+priv struct Site {
+    name: str
+    tagline: str
+    date_format: str
+    uploads_url: str
+    lang: str
+}
+
+/// The heading block of an archive. All fields are ready-to-print HTML.
+@derive(Eq, Show)
+priv struct ArchiveHead {
+    kicker: str = ""
+    title: str
+    description: str = ""
+    visually_hidden: bool = false
+}
+
+priv fn load_site() -> Site needs { sql.Db } fails { sql.Error } {
+    Site {
+        name: bloodpress.core.option_or("blogname", "bloodpress")?,
+        tagline: bloodpress.core.option_or("blogdescription", "")?,
+        date_format: bloodpress.core.option_or("date_format", DEFAULT_DATE_FORMAT)?,
+        uploads_url: bloodpress.core.option_or("bp_uploads_url", DEFAULT_UPLOADS_URL)?,
+        lang: html_lang(bloodpress.core.option_or("WPLANG", "en")?),
+    }
+}
+
+/// A WordPress locale (`en_US`, `el`) as a BCP 47 `lang` value (`en-US`, `el`); `en` when the
+/// locale holds anything but letters, digits, `_` and `-`.
+priv fn html_lang(locale: str) -> str {
+    let trimmed = locale.trim()
+    if trimmed.is_empty() || trimmed.len() > 35 { return "en" }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { return "en" }
+    }
+    trimmed.replace("_", "-")
+}
+
+priv fn esc(s: str) -> str {
+    bloodpress.core.escape_html(s)
+}
+
+/// The view's `<body>` class.
+priv fn view_class(view: bloodpress.core.View) -> str {
+    match view {
+        .Front { .. } => "view-front",
+        .Home { .. } => "view-home",
+        .Single { .. } => "view-single",
+        .Page { .. } => "view-page",
+        .Category { .. } => "view-category",
+        .Tag { .. } => "view-tag",
+        .Author { .. } => "view-author",
+        .Search { .. } => "view-search",
+        .NotFound => "view-not-found",
+    }
+}
+
+priv fn render_page(view: bloodpress.core.View, ctx: bloodpress.core.PageContext) -> str needs { sql.Db, bloodpress.core.HeadTags, bloodpress.core.ContentFilter } fails { sql.Error } {
+    let site = load_site()?
+    let main: str = match view {
+        .Front { page } => page_body(site, page)?,
+        .Page { page } => page_body(site, page)?,
+        .Single { post } => single_body(site, post)?,
+        .Home { paged } => listing_body(site, ArchiveHead { title: "Latest posts", visually_hidden: true }, paged, "/", .None)?,
+        .Category { term, paged } => listing_body(site, term_head("Category", term), paged, bloodpress.core.term_permalink(term)?, .None)?,
+        .Tag { term, paged } => listing_body(site, term_head("Tag", term), paged, bloodpress.core.term_permalink(term)?, .None)?,
+        .Author { author, paged } => listing_body(site, author_head(author)?, paged, bloodpress.core.author_permalink(author), .None)?,
+        .Search { query, paged } => listing_body(site, search_head(query, paged.total), paged, bloodpress.core.search_permalink(query), .Some(query.clone()))?,
+        .NotFound => not_found_body(),
+    }
+    document(site, ctx, view_class(view), main)?
+}
+
+/// The full HTML document around `main`.
+priv fn document(site: Site, ctx: bloodpress.core.PageContext, body_class: str, main: str) -> str needs { sql.Db, bloodpress.core.HeadTags } fails { sql.Error } {
+    let extra_head = bloodpress.core.HeadTags.head(ctx)?
+    let html: str = "<!doctype html>\n<html lang=\"${esc(site.lang)}\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+    html.push("<title>${esc(document_title(site, ctx))}</title>\n")
+    if !ctx.path.is_empty() { html.push("<link rel=\"canonical\" href=\"${esc(ctx.path)}\">\n") }
+    html.push("<meta name=\"color-scheme\" content=\"light dark\">\n<meta name=\"generator\" content=\"bloodpress\">\n")
+    html.push("<style>\n")
+    html.push(STYLESHEET)
+    html.push("</style>\n")
+    if !extra_head.is_empty() {
+        html.push(extra_head)
+        html.push("\n")
+    }
+    html.push("</head>\n<body class=\"$body_class\">\n<a class=\"skip-link\" href=\"#content\">Skip to content</a>\n")
+    html.push(site_header(site, ctx.path)?)
+    html.push("<main id=\"content\" class=\"site-main\" tabindex=\"-1\">\n")
+    html.push(main)
+    html.push("</main>\n")
+    html.push(site_footer(site, ctx.path)?)
+    html.push("</body>\n</html>\n")
+    html
+}
+
+/// `<title>` text (unescaped): the router's title, `Page N` past the first page, then the site
+/// name; the site's own front page adds the tagline instead.
+priv fn document_title(site: Site, ctx: bloodpress.core.PageContext) -> str {
+    let parts: Vec<str> = []
+    let title = ctx.title.trim()
+    if !title.is_empty() && title != site.name {
+        if ctx.kind == .Search { parts.push("Search results for “$title”") } else { parts.push(title) }
+    }
+    if ctx.page > 1 { parts.push("Page ${ctx.page}") }
+    parts.push(site.name.clone())
+    if parts.len() == 1 && ctx.kind == .Front && !site.tagline.trim().is_empty() { parts.push(site.tagline.trim()) }
+    std.text.join(parts, " – ")
+}
+
+priv fn site_header(site: Site, current_path: str) -> str needs { sql.Db } fails { sql.Error } {
+    let html: str = "<header class=\"site-header\">\n<div class=\"wrap header-inner\">\n<div class=\"branding\">\n"
+    html.push("<a class=\"site-title\" href=\"/\" rel=\"home\">${esc(site.name)}</a>\n")
+    if !site.tagline.trim().is_empty() { html.push("<p class=\"site-tagline\">${esc(site.tagline)}</p>\n") }
+    html.push("</div>\n")
+    html.push(nav_html(primary_nav()?, "Primary", "primary-nav", current_path))
+    html.push("\n</div>\n</header>\n")
+    html
+}
+
+priv fn site_footer(site: Site, current_path: str) -> str needs { sql.Db } fails { sql.Error } {
+    let html: str = "<footer class=\"site-footer\">\n<div class=\"wrap footer-inner\">\n"
+    html.push(nav_html(footer_nav()?, "Footer", "footer-nav", current_path))
+    html.push("\n<p class=\"powered\">&copy; ${esc(site.name)} &middot; Powered by bloodpress</p>\n</div>\n</footer>\n")
+    html
+}
+
+/// A post title as printable HTML, with a placeholder for untitled posts.
+priv fn title_html(p: bloodpress.core.Post) -> str {
+    if p.title.trim().is_empty() { "Untitled" } else { esc(p.title) }
+}
+
+/// The post body: block delimiters stripped or `autop` applied, then the `ContentFilter` hook.
+priv fn content_html(p: bloodpress.core.Post) -> str needs { bloodpress.core.ContentFilter } fails { sql.Error } {
+    bloodpress.core.ContentFilter.content(p, render_content(p.content))?
+}
+
+/// A `<time>` element for the post's local publication time, or `""` without a valid date.
+priv fn time_html(site: Site, p: bloodpress.core.Post) -> str {
+    let .Some(stamp) = parse_stamp(p.published_local, p.published_at) else { return "" }
+    "<time datetime=\"${esc(iso_datetime(stamp))}\">${esc(format_stamp(stamp, site.date_format))}</time>"
+}
+
+/// A static page (also the static front page): title, featured image and content.
+priv fn page_body(site: Site, page: bloodpress.core.Post) -> str needs { sql.Db, bloodpress.core.ContentFilter } fails { sql.Error } {
+    let html: str = "<article class=\"entry entry-page\">\n<header class=\"entry-header narrow\">\n"
+    html.push("<h1 class=\"entry-title\">${title_html(page)}</h1>\n</header>\n")
+    html.push(featured_figure(site, page.id)?)
+    html.push("<div class=\"entry-content narrow\">\n${content_html(page)?}\n</div>\n</article>\n")
+    html
+}
+
+/// The featured image as a `<figure>`, or `""`.
+priv fn featured_figure(site: Site, post_id: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let .Some(image) = featured_image(post_id, site.uploads_url)? else { return "" }
+    "<figure class=\"entry-media wrap\">${img_tag(image, SINGLE_IMAGE_SIZES, "entry-image", true)}</figure>\n"
+}
+
+/// Links to `terms` joined by `, `, each with `rel`.
+priv fn term_links(terms: Vec<bloodpress.core.Term>, rel: str) -> str needs { sql.Db } fails { sql.Error } {
+    let links: Vec<str> = []
+    for t in terms {
+        links.push("<a href=\"${esc(bloodpress.core.term_permalink(t)?)}\" rel=\"$rel\">${esc(t.name)}</a>")
+    }
+    std.text.join(links, ", ")
+}
+
+/// A single post: categories, title, byline and date, featured image, content, tags and links to
+/// the neighbouring posts.
+priv fn single_body(site: Site, post: bloodpress.core.Post) -> str needs { sql.Db, bloodpress.core.ContentFilter } fails { sql.Error } {
+    let html: str = "<article class=\"entry entry-single\">\n<header class=\"entry-header narrow\">\n"
+    let categories = bloodpress.core.post_terms(post.id, "category")?
+    if !categories.is_empty() {
+        html.push("<p class=\"kicker entry-categories\"><span class=\"screen-reader-text\">Categories: </span>${term_links(categories, "category tag")?}</p>\n")
+    }
+    html.push("<h1 class=\"entry-title\">${title_html(post)}</h1>\n")
+    let meta: Vec<str> = []
+    if bloodpress.core.user(post.author_id)? is .Some(author) {
+        meta.push("<span class=\"byline\">By <a class=\"author\" href=\"${esc(bloodpress.core.author_permalink(author))}\" rel=\"author\">${esc(author_name(author))}</a></span>")
+    }
+    let when = time_html(site, post)
+    if !when.is_empty() { meta.push(when) }
+    if !meta.is_empty() {
+        html.push("<p class=\"entry-meta\">${std.text.join(meta, "<span class=\"meta-sep\" aria-hidden=\"true\">&middot;</span>")}</p>\n")
+    }
+    html.push("</header>\n")
+    html.push(featured_figure(site, post.id)?)
+    html.push("<div class=\"entry-content narrow\">\n${content_html(post)?}\n</div>\n")
+    let tags = bloodpress.core.post_terms(post.id, "post_tag")?
+    if !tags.is_empty() {
+        html.push("<footer class=\"entry-footer narrow\">\n<h2 class=\"screen-reader-text\">Tags</h2>\n<ul class=\"tag-list\">")
+        for t in tags {
+            html.push("<li><a href=\"${esc(bloodpress.core.term_permalink(t)?)}\" rel=\"tag\">${esc(t.name)}</a></li>")
+        }
+        html.push("</ul>\n</footer>\n")
+    }
+    html.push("</article>\n")
+    html.push(post_navigation(post)?)
+    html
+}
+
+/// The name shown for `u`: the display name, else the slug.
+priv fn author_name(u: bloodpress.core.User) -> str {
+    if u.display_name.trim().is_empty() { u.slug.clone() } else { u.display_name.trim() }
+}
+
+/// Previous/next post links, or `""` when the post has no neighbours.
+priv fn post_navigation(post: bloodpress.core.Post) -> str needs { sql.Db } fails { sql.Error } {
+    let older = bloodpress.core.adjacent_post(post, true)?
+    let newer = bloodpress.core.adjacent_post(post, false)?
+    if older.is_none() && newer.is_none() { return "" }
+    let html: str = "<nav class=\"post-nav narrow\" aria-label=\"Posts\">\n"
+    if older is .Some(p) {
+        html.push("<a class=\"post-nav-prev\" href=\"${esc(bloodpress.core.post_permalink(p)?)}\" rel=\"prev\"><span class=\"post-nav-label\">Previous post</span><span class=\"post-nav-title\">${title_html(p)}</span></a>\n")
+    }
+    if newer is .Some(p) {
+        html.push("<a class=\"post-nav-next\" href=\"${esc(bloodpress.core.post_permalink(p)?)}\" rel=\"next\"><span class=\"post-nav-label\">Next post</span><span class=\"post-nav-title\">${title_html(p)}</span></a>\n")
+    }
+    html.push("</nav>\n")
+    html
+}
+
+priv fn term_head(kind: str, t: bloodpress.core.Term) -> ArchiveHead {
+    let description = if t.description.trim().is_empty() { "" } else { autop(t.description) }
+    ArchiveHead { kicker: esc(kind), title: esc(t.name), description }
+}
+
+priv fn author_head(u: bloodpress.core.User) -> ArchiveHead needs { sql.Db } fails { sql.Error } {
+    let bio = bloodpress.core.user_meta(u.id, "description")? ?? ""
+    let description = if bio.trim().is_empty() { "" } else { "<p>${esc(bio.trim())}</p>" }
+    ArchiveHead { kicker: "Author", title: esc(author_name(u)), description }
+}
+
+priv fn search_head(query: str, total: i64) -> ArchiveHead {
+    let count = if total == 1 { "1 result" } else { "$total results" }
+    ArchiveHead { kicker: "Search results", title: "&ldquo;${esc(query)}&rdquo;", description: "<p>$count</p>" }
+}
+
+/// A search form; `query` pre-fills the field.
+priv fn search_form(query: str) -> str {
+    "<form class=\"search-form\" role=\"search\" method=\"get\" action=\"/\"><label class=\"screen-reader-text\" for=\"search-field\">Search for</label><input id=\"search-field\" type=\"search\" name=\"s\" value=\"${esc(query)}\" placeholder=\"Search…\" required><button type=\"submit\">Search</button></form>"
+}
+
+/// An archive page: heading, post cards (or an empty state) and pagination under `base`.
+priv fn listing_body(site: Site, head: ArchiveHead, paged: bloodpress.core.Paged, base: str, query: Option<str>) -> str needs { sql.Db } fails { sql.Error } {
+    let html: str = "<section class=\"archive wrap\">\n"
+    if head.visually_hidden {
+        html.push("<h1 class=\"screen-reader-text\">${head.title}</h1>\n")
+    } else {
+        html.push("<header class=\"archive-header\">\n")
+        if !head.kicker.is_empty() { html.push("<p class=\"kicker\">${head.kicker}</p>\n") }
+        html.push("<h1 class=\"archive-title\">${head.title}</h1>\n")
+        if !head.description.is_empty() { html.push("<div class=\"archive-description\">${head.description}</div>\n") }
+        if query is .Some(q) { html.push(search_form(q)) }
+        html.push("</header>\n")
+    }
+    if paged.posts.is_empty() {
+        let message = if query.is_some() { "Nothing matched your search. Try different or fewer words." } else { "There are no posts here yet." }
+        html.push("<div class=\"empty-state\"><p>$message</p></div>\n")
+    } else {
+        html.push("<div class=\"card-list\">\n")
+        for i in 0..paged.posts.len() {
+            html.push(card_html(site, paged.posts[i], i == 0 && paged.page <= 1)?)
+        }
+        html.push("</div>\n")
+    }
+    html.push(pagination(base, paged.page, paged.total_pages))
+    html.push("</section>\n")
+    html
+}
+
+/// The plain-text excerpt for a card: the hand-written excerpt, else the start of the content.
+priv fn excerpt_html(p: bloodpress.core.Post) -> str {
+    if !p.excerpt.trim().is_empty() { return summarize(p.excerpt, MANUAL_EXCERPT_WORDS) }
+    summarize(p.content, EXCERPT_WORDS)
+}
+
+/// One post card. `lead` marks the first card of a first page, which the layout features.
+priv fn card_html(site: Site, p: bloodpress.core.Post, lead: bool) -> str needs { sql.Db } fails { sql.Error } {
+    let href = esc(bloodpress.core.post_permalink(p)?)
+    let html: str = if lead { "<article class=\"card card-lead\">\n" } else { "<article class=\"card\">\n" }
+    if featured_image(p.id, site.uploads_url)? is .Some(image) {
+        let sizes = if lead { LEAD_IMAGE_SIZES } else { CARD_IMAGE_SIZES }
+        html.push("<a class=\"card-media\" href=\"$href\" tabindex=\"-1\" aria-hidden=\"true\">${img_tag(image, sizes, "card-image", lead)}</a>\n")
+    }
+    html.push("<div class=\"card-body\">\n<h2 class=\"card-title\"><a href=\"$href\">${title_html(p)}</a></h2>\n")
+    let when = time_html(site, p)
+    if !when.is_empty() { html.push("<p class=\"card-meta\">$when</p>\n") }
+    let excerpt = excerpt_html(p)
+    if !excerpt.is_empty() { html.push("<p class=\"card-excerpt\">$excerpt</p>\n") }
+    html.push("</div>\n</article>\n")
+    html
+}
+
+priv fn not_found_body() -> str {
+    "<section class=\"not-found narrow\">\n<header class=\"archive-header\">\n<p class=\"kicker\">Error 404</p>\n<h1 class=\"archive-title\">Page not found</h1>\n</header>\n<p>The page you were looking for has moved or never existed. Try a search, or start again from the <a href=\"/\">home page</a>.</p>\n${search_form("")}\n</section>\n"
+}

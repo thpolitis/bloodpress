@@ -1,0 +1,9 @@
+/// The default bloodpress theme: a self-contained, accessible, responsive HTML5 theme with embedded CSS.
+Package {
+    name: "bloodpress.theme.default"
+    deps: [
+        Dep { name: "bloodpress.core", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

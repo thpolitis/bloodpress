@@ -1,0 +1,90 @@
+namespace bloodpress.theme.default
+
+test "autop wraps blank-line separated text in paragraphs" {
+    assert autop("First\n\nSecond") == "<p>First</p>\n<p>Second</p>\n"
+    assert autop("One\n\n\n\nTwo") == "<p>One</p>\n<p>Two</p>\n"
+    assert autop("CRLF one\r\n\r\nCRLF two") == "<p>CRLF one</p>\n<p>CRLF two</p>\n"
+}
+
+test "autop turns single newlines into br tags" {
+    assert autop("Good\nmorning") == "<p>Good<br />\nmorning</p>\n"
+    assert autop("Already<br>\nbroken") == "<p>Already<br />\nbroken</p>\n"
+    assert autop("a<br/>b") == "<p>a<br />b</p>\n"
+}
+
+test "autop returns nothing for blank input" {
+    assert autop("") == ""
+    assert autop("  \n\t \n") == ""
+}
+
+test "autop turns double br into a paragraph break" {
+    assert autop("a<br><br>b") == "<p>a</p>\n<p>b</p>\n"
+    assert autop("a<br />\n <br/>b") == "<p>a</p>\n<p>b</p>\n"
+}
+
+test "autop keeps block elements out of paragraphs" {
+    assert autop("<div>x</div>") == "<div>x</div>\n"
+    assert autop("<h2>Title</h2>\nText") == "<h2>Title</h2>\n<p>Text</p>\n"
+    assert autop("<ul>\n<li>One</li>\n<li>Two</li>\n</ul>") == "<ul>\n<li>One</li>\n<li>Two</li>\n</ul>\n"
+    assert autop("<hr>Below") == "<hr>\n<p>Below</p>\n"
+}
+
+test "autop moves paragraphs inside blockquotes" {
+    assert autop("<blockquote>Quote</blockquote>") == "<blockquote><p>Quote</p></blockquote>\n"
+    assert autop("<blockquote cite=\"x\">A\n\nB</blockquote>") == "<blockquote cite=\"x\"><p>A</p>\n<p>B</p></blockquote>\n"
+}
+
+test "autop closes a paragraph left open inside a div" {
+    assert autop("<div>\ntext</div>") == "<div>\ntext</div>\n"
+    assert autop("<div>a\n\nb</div>") == "<div>a</p>\n<p>b</p></div>\n"
+    assert autop("<div>\n\nb</div>") == "<div>\n<p>b</p></div>\n"
+}
+
+test "autop leaves pre contents untouched" {
+    assert autop("<pre>a\n\nb</pre>\n\nText") == "<pre>a\n\nb</pre>\n<p>Text</p>\n"
+    assert autop("<pre class=\"code\">x\ny</pre>") == "<pre class=\"code\">x\ny</pre>\n"
+}
+
+test "autop keeps newlines inside tags and comments" {
+    assert autop("<a href=\"x\"\ntitle=\"y\">link</a>") == "<p><a href=\"x\"\ntitle=\"y\">link</a></p>\n"
+    assert autop("Text <!-- a\n\nb --> more") == "<p>Text <!-- a\n\nb --> more</p>\n"
+}
+
+test "autop keeps newlines inside script and style" {
+    assert autop("<script>a\nb</script>") == "<p><script>a\nb</script></p>\n"
+    assert autop("<style>p{}\na{}</style>") == "<style>p{}\na{}</style>\n"
+}
+
+test "autop squeezes whitespace around options, captions and media sources" {
+    assert squeeze("a \n <option>x</option> \n b", .OptionOpen) == "a<option>x</option> \n b"
+    assert squeeze("a<option>x</option> \n b", .OptionClose) == "a<option>x</option>b"
+    assert squeeze("<video controls>\n  <source src=\"a.mp4\">\n</video>", .MediaOpen) == "<video controls><source src=\"a.mp4\">\n</video>"
+    assert squeeze("<x>\n <source src=\"a\">\n </x>", .SourceOrTrack) == "<x><source src=\"a\"></x>"
+    assert autop("<figure><img src=\"a.jpg\">\n<figcaption>Cap</figcaption>\n</figure>") == "<figure><img src=\"a.jpg\"><figcaption>Cap</figcaption></figure>\n"
+}
+
+test "autop keeps list items out of paragraphs" {
+    assert autop("<li>Loose item</li>") == "<li>Loose item</li>\n"
+}
+
+test "autop handles inline markup and entities untouched" {
+    assert autop("Tom &amp; <em>Jerry</em>") == "<p>Tom &amp; <em>Jerry</em></p>\n"
+    assert autop("Καλημέρα\n\nκόσμε") == "<p>Καλημέρα</p>\n<p>κόσμε</p>\n"
+}
+
+test "block delimiters are stripped and other comments kept" {
+    let raw = "<!-- wp:paragraph -->\n<p>Hi</p>\n<!-- /wp:paragraph -->\n\n<!-- wp:core/image {\"id\":5} -->\n<figure>x</figure>\n<!-- /wp:core/image -->"
+    assert strip_block_delimiters(raw) == "<p>Hi</p>\n\n<figure>x</figure>\n"
+    assert strip_block_delimiters("<!-- wp:separator /--><hr>") == "<hr>"
+    assert strip_block_delimiters("<!-- note --><p>a</p>") == "<!-- note --><p>a</p>"
+    assert strip_block_delimiters("<!-- wp:Upper --> stays") == "<!-- wp:Upper --> stays"
+    assert strip_block_delimiters("<!-- wp:unterminated") == "<!-- wp:unterminated"
+    assert strip_block_delimiters("") == ""
+}
+
+test "render_content picks block stripping or autop" {
+    assert has_blocks("<!-- wp:paragraph --><p>a</p><!-- /wp:paragraph -->")
+    assert !has_blocks("plain\n\ntext")
+    assert render_content("<!-- wp:paragraph -->\n<p>a\nb</p>\n<!-- /wp:paragraph -->") == "<p>a\nb</p>\n"
+    assert render_content("a\nb") == "<p>a<br />\nb</p>\n"
+}

@@ -1,0 +1,49 @@
+/// Archive pagination: `/page/N/` paths under an archive's base path and the pager markup.
+namespace bloodpress.theme.default
+
+/// How many page numbers to show on each side of the current page.
+const PAGER_RADIUS: i64 = 2
+
+/// The page numbers a pager lists: the first, the last and those within `PAGER_RADIUS` of
+/// `current`, ascending. A `0` marks each gap.
+priv fn pager_numbers(current: i64, total: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let last_shown: i64 = 0
+    let candidates: Vec<i64> = [1]
+    for n in (current - PAGER_RADIUS)..(current + PAGER_RADIUS + 1) {
+        if n > 1 && n < total { candidates.push(n) }
+    }
+    if total > 1 { candidates.push(total) }
+    for n in candidates {
+        if n <= last_shown { continue }
+        if n > last_shown + 1 { out.push(0) }
+        out.push(n)
+        last_shown = n
+    }
+    out
+}
+
+/// The pager for page `page` of `total_pages` under `base`: previous/next links and numbered
+/// pages with gaps. Empty when everything fits on one page. Out-of-range pages are clamped.
+pub fn pagination(base: str, page: i64, total_pages: i64) -> str {
+    if total_pages <= 1 { return "" }
+    let current = std.num.clamp(page, 1, total_pages)
+    let html: str = "<nav class=\"pagination\" aria-label=\"Pagination\"><ul class=\"pagination-list\">"
+    if current > 1 {
+        html.push("<li><a class=\"page-link page-prev\" rel=\"prev\" href=\"${bloodpress.core.escape_html(bloodpress.core.paged_permalink(base, current - 1))}\"><span aria-hidden=\"true\">&larr;</span> Previous</a></li>")
+    }
+    for n in pager_numbers(current, total_pages) {
+        if n == 0 {
+            html.push("<li class=\"page-gap\" aria-hidden=\"true\">&hellip;</li>")
+        } else if n == current {
+            html.push("<li><span class=\"page-link page-number is-current\" aria-current=\"page\"><span class=\"screen-reader-text\">Page </span>$n</span></li>")
+        } else {
+            html.push("<li><a class=\"page-link page-number\" href=\"${bloodpress.core.escape_html(bloodpress.core.paged_permalink(base, n))}\"><span class=\"screen-reader-text\">Page </span>$n</a></li>")
+        }
+    }
+    if current < total_pages {
+        html.push("<li><a class=\"page-link page-next\" rel=\"next\" href=\"${bloodpress.core.escape_html(bloodpress.core.paged_permalink(base, current + 1))}\">Next <span aria-hidden=\"true\">&rarr;</span></a></li>")
+    }
+    html.push("</ul></nav>")
+    html
+}

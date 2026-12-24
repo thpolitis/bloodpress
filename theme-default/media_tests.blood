@@ -1,0 +1,80 @@
+namespace bloodpress.theme.default
+
+const COVER_META: str = "{\"width\":2400,\"height\":1600,\"file\":\"2026/05/cover.jpg\",\"sizes\":{\"thumbnail\":{\"file\":\"cover-150x150.jpg\",\"width\":150,\"height\":150},\"medium\":{\"file\":\"cover-300x200.jpg\",\"width\":300,\"height\":200},\"large\":{\"file\":\"cover-1024x683.jpg\",\"width\":1024,\"height\":683},\"medium_large\":{\"file\":\"cover-768x512.jpg\",\"width\":768,\"height\":512}}}"
+
+test "srcset lists scaled sizes by width and skips crops and oversized originals" {
+    let .Some(image) = image_from_attachment("/wp-content/uploads/", AttachmentData { file: "2026/05/cover.jpg", metadata: COVER_META, alt: " A red door " }) else {
+        assert false
+        return
+    }
+    assert image.src == "/wp-content/uploads/2026/05/cover-1024x683.jpg"
+    assert image.width == 1024 && image.height == 683
+    assert image.alt == "A red door"
+    assert image.srcset == "/wp-content/uploads/2026/05/cover-300x200.jpg 300w, /wp-content/uploads/2026/05/cover-768x512.jpg 768w, /wp-content/uploads/2026/05/cover-1024x683.jpg 1024w"
+}
+
+test "the original joins srcset when it is small enough" {
+    let meta = "{\"width\":1200,\"height\":800,\"sizes\":{\"medium\":{\"file\":\"a-300x200.jpg\",\"width\":\"300\",\"height\":\"200\"}}}"
+    let .Some(image) = image_from_attachment("/up", AttachmentData { file: "a.jpg", metadata: meta, alt: "" }) else {
+        assert false
+        return
+    }
+    assert image.src == "/up/a.jpg"
+    assert image.width == 1200 && image.height == 800
+    assert image.srcset == "/up/a-300x200.jpg 300w, /up/a.jpg 1200w"
+}
+
+test "unreadable or minimal metadata still gives a plain image" {
+    assert image_from_attachment("/up", AttachmentData { file: "x.png", metadata: "a:1:{s:5:\"width\";i:10;}", alt: "" }) == .Some(Image { src: "/up/x.png" })
+    assert image_from_attachment("/up", AttachmentData { file: "x.png", metadata: "", alt: "" }) == .Some(Image { src: "/up/x.png" })
+    let empty_sizes = image_from_attachment("/up", AttachmentData { file: "x.png", metadata: "{\"width\":10,\"height\":5,\"sizes\":[]}", alt: "" }) ?? Image { src: "" }
+    assert empty_sizes.srcset == "" && empty_sizes.width == 10
+    let one_size = image_from_attachment("/up", AttachmentData { file: "x.png", metadata: "{\"width\":10,\"height\":5,\"sizes\":{\"s\":{\"file\":\"x-4x2.png\",\"width\":4,\"height\":2}}}", alt: "" }) ?? Image { src: "" }
+    assert one_size.srcset == "/up/x-4x2.png 4w, /up/x.png 10w"
+}
+
+test "unsafe attachment paths are refused" {
+    assert image_from_attachment("/up", AttachmentData { file: "../etc/passwd", metadata: "", alt: "" }) is .None
+    assert image_from_attachment("/up", AttachmentData { file: "/abs/a.jpg", metadata: "", alt: "" }) is .None
+    assert image_from_attachment("/up", AttachmentData { file: "https://evil.example/a.jpg", metadata: "", alt: "" }) is .None
+    assert image_from_attachment("/up", AttachmentData { file: "a\\b.jpg", metadata: "", alt: "" }) is .None
+    assert image_from_attachment("/up", AttachmentData { file: "", metadata: "", alt: "" }) is .None
+    let traversal = "{\"width\":10,\"height\":10,\"sizes\":{\"s\":{\"file\":\"../x-5x5.jpg\",\"width\":5,\"height\":5}}}"
+    let image = image_from_attachment("/up", AttachmentData { file: "2026/a.jpg", metadata: traversal, alt: "" }) ?? Image { src: "" }
+    assert image.srcset == ""
+}
+
+test "file names are percent-encoded in URLs" {
+    let image = image_from_attachment("/up", AttachmentData { file: "2026/my photo\".jpg", metadata: "", alt: "" }) ?? Image { src: "" }
+    assert image.src == "/up/2026/my%20photo%22.jpg"
+}
+
+test "img_tag escapes attributes and picks the loading strategy" {
+    let image = Image { src: "/a.jpg", srcset: "/a.jpg 100w, /b.jpg 200w", width: 200, height: 100, alt: "\"><script>" }
+    let lazy = img_tag(image, "100vw", "card-image", false)
+    assert lazy == "<img class=\"card-image\" src=\"/a.jpg\" alt=\"&quot;&gt;&lt;script&gt;\" srcset=\"/a.jpg 100w, /b.jpg 200w\" sizes=\"100vw\" width=\"200\" height=\"100\" loading=\"lazy\" decoding=\"async\">"
+    let eager = img_tag(Image { src: "/c.jpg" }, "100vw", "x", true)
+    assert eager == "<img class=\"x\" src=\"/c.jpg\" alt=\"\" fetchpriority=\"high\" decoding=\"async\">"
+}
+
+test "featured_image follows the thumbnail to an image attachment" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = bloodpress.core.migrate()?
+        let _ = bloodpress.core.save_post(bloodpress.core.Post { id: 70, kind: "attachment", status: "inherit", mime_type: "image/jpeg" })?
+        bloodpress.core.set_post_meta(70, "_wp_attached_file", "2026/05/cover.jpg")?
+        bloodpress.core.set_post_meta(70, "_wp_attachment_metadata", COVER_META)?
+        bloodpress.core.set_post_meta(70, "_wp_attachment_image_alt", "A red door")?
+        bloodpress.core.set_post_meta(10, "_thumbnail_id", "70")?
+        assert featured_image(10, "/media")? is .Some(img) && img.src == "/media/2026/05/cover-1024x683.jpg" && img.alt == "A red door"
+        assert featured_image(11, "/media")? is .None
+        bloodpress.core.set_post_meta(12, "_thumbnail_id", "not-a-number")?
+        assert featured_image(12, "/media")? is .None
+        let _ = bloodpress.core.save_post(bloodpress.core.Post { id: 71, kind: "attachment", status: "inherit", mime_type: "application/pdf" })?
+        bloodpress.core.set_post_meta(71, "_wp_attached_file", "2026/05/doc.pdf")?
+        bloodpress.core.set_post_meta(13, "_thumbnail_id", "71")?
+        assert featured_image(13, "/media")? is .None
+        let _ = bloodpress.core.save_post(bloodpress.core.Post { id: 72, kind: "post", status: "publish" })?
+        bloodpress.core.set_post_meta(14, "_thumbnail_id", "72")?
+        assert featured_image(14, "/media")? is .None
+    }
+}

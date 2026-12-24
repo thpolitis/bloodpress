@@ -1,0 +1,47 @@
+namespace bloodpress.theme.default
+
+test "strip_tags drops markup, comments, scripts and styles" {
+    assert collapse_space(strip_tags("<p>One <em>two</em></p><p>three</p>")) == "One two three"
+    assert collapse_space(strip_tags("a<!-- wp:paragraph {\"x\":1} -->b<!-- /wp:paragraph -->")) == "ab"
+    assert collapse_space(strip_tags("x<script>alert('<p>')</script>y<style>p{}</style>z")) == "x y z"
+    assert collapse_space(strip_tags("line<br>break")) == "line break"
+    assert strip_tags("1 < 2 and 3 > 2") == "1 < 2 and 3 > 2"
+    assert strip_tags("<unterminated") == ""
+}
+
+test "summarize trims to a word count and keeps entities intact" {
+    assert summarize("<p>one two three four</p>", 2) == "one two&hellip;"
+    assert summarize("<p>one two</p>", 2) == "one two"
+    assert summarize("Tom &amp; Jerry&#8217;s <b>show</b>", 10) == "Tom &amp; Jerry&#8217;s show"
+    assert summarize("AT&T <script>x</script> \"quoted\"", 10) == "AT&amp;T &quot;quoted&quot;"
+    assert summarize("a &lt;script&gt; b", 10) == "a &lt;script&gt; b"
+    assert summarize("", 10) == ""
+}
+
+test "escape_text_keeping_entities only keeps well-formed references" {
+    assert escape_text_keeping_entities("&amp; &#38; &#x26; &bogus &; &#; &#xZ;") == "&amp; &#38; &#x26; &amp;bogus &amp;; &amp;#; &amp;#xZ;"
+    assert escape_text_keeping_entities("<b>'q'</b>") == "&lt;b&gt;&#39;q&#39;&lt;/b&gt;"
+}
+
+test "encode_segment percent-encodes everything outside the unreserved set" {
+    assert encode_segment("good morning") == "good%20morning"
+    assert encode_segment("a/b?c&d") == "a%2Fb%3Fc%26d"
+    assert encode_segment("<script>") == "%3Cscript%3E"
+    assert encode_path("2024/05/my photo.jpg") == "2024/05/my%20photo.jpg"
+}
+
+test "safe_url drops dangerous schemes and keeps relative links" {
+    assert safe_url("https://example.org/a?b=1#c") == "https://example.org/a?b=1#c"
+    assert safe_url("/about/") == "/about/"
+    assert safe_url("#top") == "#top"
+    assert safe_url("mailto:hi@example.org") == "mailto:hi@example.org"
+    assert safe_url("javascript:alert(1)") == ""
+    assert safe_url(" JaVa\tScript:alert(1)") == ""
+    assert safe_url("data:text/html,x") == ""
+    assert safe_url("/path?next=javascript:x") == "/path?next=javascript:x"
+}
+
+test "clean_classes keeps only safe class names" {
+    assert clean_classes("  menu-item  \"><script> featured_1 ") == "menu-item script featured_1"
+    assert clean_classes("") == ""
+}

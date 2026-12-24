@@ -1,0 +1,108 @@
+namespace bloodpress.theme.default
+
+priv fn seed_menu_targets() needs { sql.Db } fails { sql.Error } {
+    let _ = bloodpress.core.migrate()?
+    let _ = bloodpress.core.save_post(bloodpress.core.Post { id: 50, kind: "page", status: "publish", slug: "about", title: "About us", menu_order: 2 })?
+    let _ = bloodpress.core.save_post(bloodpress.core.Post { id: 51, kind: "page", status: "publish", slug: "team", title: "Team", parent_id: 50 })?
+    let _ = bloodpress.core.save_post(bloodpress.core.Post { id: 52, kind: "page", status: "publish", slug: "contact", title: "Contact", menu_order: 1 })?
+    let _ = bloodpress.core.save_post(bloodpress.core.Post { id: 53, kind: "page", status: "draft", slug: "secret", title: "Secret plans" })?
+    let _ = bloodpress.core.save_post(bloodpress.core.Post { id: 54, kind: "page", status: "publish", slug: "history", title: "History", parent_id: 51 })?
+    let _ = bloodpress.core.save_term(bloodpress.core.Term { id: 5, taxonomy: "category", slug: "news", name: "News & Views" })?
+}
+
+priv fn item(id: i64, position: i64, parent_id: i64, title: str, kind: str, object_id: i64, url: str) -> bloodpress.core.MenuItem {
+    bloodpress.core.MenuItem { id, menu: "main", parent_id, position, title: title.clone(), url: url.clone(), object_kind: kind.clone(), object_id }
+}
+
+test "menu items link to object permalinks and fall back to object titles" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        seed_menu_targets()?
+        bloodpress.core.set_menu_location("primary", "main")?
+        let _ = bloodpress.core.save_menu_item(item(1, 1, 0, "", "page", 50, ""))?
+        let _ = bloodpress.core.save_menu_item(item(2, 2, 0, "", "category", 5, ""))?
+        let _ = bloodpress.core.save_menu_item(item(3, 3, 0, "Docs", "custom", 0, "https://docs.example.org/"))?
+        let nav = primary_nav()?
+        assert nav.len() == 3
+        assert nav[0].link == NavLink { label: "About us", href: "/about/" }
+        assert nav[1].link.label == "News & Views" && nav[1].link.href == "/category/news/"
+        assert nav[2].link.href == "https://docs.example.org/"
+        let html = nav_html(nav, "Primary", "primary-nav", "/about/")
+        assert html.contains("<nav class=\"primary-nav\" aria-label=\"Primary\"><ul class=\"menu\">")
+        assert html.contains("<a href=\"/about/\" aria-current=\"page\">About us</a>")
+        assert html.contains(">News &amp; Views</a>")
+    }
+}
+
+test "child items nest one level and deeper items join their top-level ancestor" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        seed_menu_targets()?
+        bloodpress.core.set_menu_location("primary", "main")?
+        let _ = bloodpress.core.save_menu_item(item(1, 1, 0, "Company", "page", 50, ""))?
+        let _ = bloodpress.core.save_menu_item(item(2, 2, 1, "", "page", 51, ""))?
+        let _ = bloodpress.core.save_menu_item(item(3, 3, 2, "Our history", "page", 54, ""))?
+        let _ = bloodpress.core.save_menu_item(item(4, 4, 0, "Contact", "page", 52, ""))?
+        let nav = primary_nav()?
+        assert nav.len() == 2
+        assert nav[0].children.len() == 2
+        assert nav[0].children[0].label == "Team" && nav[0].children[0].href == "/about/team/"
+        assert nav[0].children[1].label == "Our history" && nav[0].children[1].href == "/about/team/history/"
+        assert nav[1].children.is_empty()
+        let html = nav_html(nav, "Primary", "primary-nav", "/about/team/")
+        assert html.contains("<li class=\"menu-item has-children current-ancestor\"><a href=\"/about/\">Company</a><ul class=\"sub-menu\"><li class=\"menu-item\"><a href=\"/about/team/\" aria-current=\"page\">Team</a></li>")
+    }
+}
+
+test "unpublished, missing and unsafe menu targets are handled" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        seed_menu_targets()?
+        bloodpress.core.set_menu_location("primary", "main")?
+        let _ = bloodpress.core.save_menu_item(item(1, 1, 0, "Draft", "page", 53, ""))?
+        let _ = bloodpress.core.save_menu_item(item(2, 2, 0, "Gone", "post", 999, ""))?
+        let _ = bloodpress.core.save_menu_item(item(3, 3, 0, "Click", "custom", 0, "javascript:alert(1)"))?
+        let _ = bloodpress.core.save_menu_item(item(4, 4, 1, "Orphan", "custom", 0, "/orphan/"))?
+        let _ = bloodpress.core.save_menu_item(bloodpress.core.MenuItem { id: 5, menu: "main", position: 5, title: "<b>Ext</b>", url: "https://example.org/", target: "_blank", classes: "cta \"x" })?
+        let nav = primary_nav()?
+        assert nav.len() == 3
+        assert nav[0].link == NavLink { label: "Click", href: "" }
+        assert nav[1].link.label == "Orphan"
+        let html = nav_html(nav, "Primary", "primary-nav", "/")
+        assert html.contains("<span class=\"menu-label\">Click</span>")
+        assert !html.contains("javascript:")
+        assert !html.contains("Secret")
+        assert html.contains("<li class=\"menu-item cta x\"><a href=\"https://example.org/\" target=\"_blank\" rel=\"noopener\">&lt;b&gt;Ext&lt;/b&gt;</a></li>")
+    }
+}
+
+test "without a primary menu the published pages are listed" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        seed_menu_targets()?
+        let nav = primary_nav()?
+        assert nav.len() == 2
+        assert nav[0].link == NavLink { label: "Contact", href: "/contact/" }
+        assert nav[1].link == NavLink { label: "About us", href: "/about/" }
+        assert nav[1].children.len() == 2
+        assert nav[1].children[0].label == "History" || nav[1].children[0].label == "Team"
+    }
+}
+
+test "the footer menu falls back from footer to footer_menu and may be absent" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        seed_menu_targets()?
+        assert footer_nav()?.is_empty()
+        assert nav_html(footer_nav()?, "Footer", "footer-nav", "/") == ""
+        bloodpress.core.set_menu_location("footer_menu", "legal")?
+        let _ = bloodpress.core.save_menu_item(bloodpress.core.MenuItem { id: 9, menu: "legal", position: 1, title: "Privacy", url: "/privacy/" })?
+        let nav = footer_nav()?
+        assert nav.len() == 1 && nav[0].link.label == "Privacy"
+        bloodpress.core.set_menu_location("footer", "main")?
+        let _ = bloodpress.core.save_menu_item(item(10, 1, 0, "Imprint", "custom", 0, "/imprint/"))?
+        assert footer_nav()?[0].link.label == "Imprint"
+    }
+}
+
+test "menu parent cycles terminate" {
+    let a = NavNode { id: 1, parent_id: 2, link: NavLink { label: "A", href: "/a/" } }
+    let b = NavNode { id: 2, parent_id: 1, link: NavLink { label: "B", href: "/b/" } }
+    let groups = group_nodes([a, b])
+    assert groups.len() == 2
+}

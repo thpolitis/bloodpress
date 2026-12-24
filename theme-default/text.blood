@@ -1,0 +1,247 @@
+/// Pure text helpers shared by the content pipeline and the templates: byte scanning, tag
+/// stripping, word trimming, entity-safe escaping, URL encoding and URL/class sanitizing.
+namespace bloodpress.theme.default
+
+/// Whether `b` is whitespace the way PCRE's `\s` sees it: space, tab, LF, VT, FF or CR.
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+/// The first index at or after `from` that is not whitespace, or `s.len()`.
+priv fn skip_space(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && is_space(s.byte(i)) { i += 1 }
+    i
+}
+
+/// Whether `needle` occurs in `s` exactly at byte `at`.
+priv fn has_at(s: str, at: u64, needle: str) -> bool {
+    at <= s.len() && needle.len() <= s.len() - at && s.matches_at(at, needle)
+}
+
+/// Like `has_at`, ignoring ASCII case.
+priv fn has_at_fold(s: str, at: u64, needle: str) -> bool {
+    if at > s.len() || needle.len() > s.len() - at { return false }
+    for k in 0..needle.len() {
+        if std.text.ascii_lower(s.byte(at + k)) != std.text.ascii_lower(needle.byte(k)) { return false }
+    }
+    true
+}
+
+/// The index of the first `b` at or after `from`, or `s.len()`.
+priv fn next_byte(s: str, from: u64, b: u8) -> u64 {
+    let i = from
+    while i < s.len() && s.byte(i) != b { i += 1 }
+    i
+}
+
+/// The index of the first `needle` at or after `from`, or `s.len()`.
+priv fn next_text(s: str, from: u64, needle: str) -> u64 {
+    if from >= s.len() { return s.len() }
+    s.find_from(needle, from) ?? s.len()
+}
+
+/// `b` as UTF-8 text; every producer in this package only splits text at ASCII bytes.
+priv fn finish(b: std.bytes.Bytes) -> str {
+    b.to_str() ?? ""
+}
+
+/// `s` without leading and trailing `\n` (other whitespace is kept).
+priv fn trim_newlines(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && s.byte(start) == '\n' { start += 1 }
+    while end > start && s.byte(end - 1) == '\n' { end -= 1 }
+    s[start..end]
+}
+
+/// `s` with every whitespace run collapsed to one space and both ends trimmed.
+priv fn collapse_space(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let pending = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_space(b) {
+            pending = !out.is_empty()
+        } else {
+            if pending { out.push_byte(' ') }
+            pending = false
+            out.push_byte(b)
+        }
+    }
+    finish(out)
+}
+
+/// Tag names whose removal must leave a word break behind when stripping markup.
+priv fn breaks_words(s: str, name_at: u64) -> bool {
+    has_at_fold(s, name_at, "br") || has_at_fold(s, name_at, "img") || has_at_fold(s, name_at, "li") || has_at_fold(s, name_at, "td") || has_at_fold(s, name_at, "th") || block_name_len(s, name_at) > 0
+}
+
+/// `html` as plain text: comments, tags, and the contents of `script`/`style` elements removed.
+/// Block-level tags leave a space so words from adjacent paragraphs stay apart. Entities are
+/// left untouched.
+pub fn strip_tags(html: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(html.len())
+    let i: u64 = 0
+    while i < html.len() {
+        let b = html.byte(i)
+        if b != '<' {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if has_at(html, i, "<!--") {
+            let close = next_text(html, i + 4, "-->")
+            i = std.num.min(close + 3, html.len())
+            continue
+        }
+        let name_at = if i + 1 < html.len() && html.byte(i + 1) == '/' { i + 2 } else { i + 1 }
+        if name_at >= html.len() || !std.text.is_ascii_alpha(html.byte(name_at)) {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        let raw_text = name_at == i + 1 && (has_at_fold(html, name_at, "script") || has_at_fold(html, name_at, "style"))
+        if raw_text {
+            let closer = if has_at_fold(html, name_at, "script") { "</script" } else { "</style" }
+            let close = find_fold(html, i + 1, closer)
+            i = std.num.min(next_byte(html, close, '>') + 1, html.len())
+            out.push_byte(' ')
+            continue
+        }
+        if breaks_words(html, name_at) { out.push_byte(' ') }
+        i = std.num.min(next_byte(html, i, '>') + 1, html.len())
+    }
+    finish(out)
+}
+
+/// The index of the first ASCII-case-insensitive `needle` at or after `from`, or `s.len()`.
+priv fn find_fold(s: str, from: u64, needle: str) -> u64 {
+    let i = from
+    while i < s.len() {
+        if has_at_fold(s, i, needle) { return i }
+        i += 1
+    }
+    s.len()
+}
+
+/// The first `limit` whitespace-separated words of `text`, joined by single spaces, and whether
+/// any words were dropped.
+priv fn trim_words(text: str, limit: u64) -> (str, bool) {
+    let words = collapse_space(text)
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < words.len() {
+        if words.byte(i) == ' ' {
+            count += 1
+            if count == limit { return (words[0..i].clone(), true) }
+        }
+        i += 1
+    }
+    (words, false)
+}
+
+/// Whether a valid character reference (`&name;`, `&#123;`, `&#x1F;`) starts at `at`.
+priv fn entity_at(s: str, at: u64) -> bool {
+    let i = at + 1
+    if i >= s.len() { return false }
+    if s.byte(i) == '#' {
+        i += 1
+        let hex = i < s.len() && (s.byte(i) == 'x' || s.byte(i) == 'X')
+        if hex { i += 1 }
+        let digits_at = i
+        while i < s.len() && i - digits_at < 8 && (if hex { std.text.is_ascii_hexdigit(s.byte(i)) } else { std.text.is_ascii_digit(s.byte(i)) }) { i += 1 }
+        return i > digits_at && i < s.len() && s.byte(i) == ';'
+    }
+    if !std.text.is_ascii_alpha(s.byte(i)) { return false }
+    let name_at = i
+    while i < s.len() && i - name_at < 32 && std.text.is_ascii_alnum(s.byte(i)) { i += 1 }
+    i < s.len() && s.byte(i) == ';'
+}
+
+/// `s` safe for HTML text and quoted attributes while keeping existing character references:
+/// a well-formed `&amp;` or `&#8217;` stays, a bare `&` becomes `&amp;`, and `< > " '` are escaped.
+pub fn escape_text_keeping_entities(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        match b {
+            '&' => if entity_at(s, i) { out.push_byte('&') } else { out.push_str("&amp;") },
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push_byte(b),
+        }
+    }
+    finish(out)
+}
+
+/// A plain-text summary of `html` of at most `limit` words, safe to print as HTML text, with an
+/// ellipsis when words were dropped.
+pub fn summarize(html: str, limit: u64) -> str {
+    let (words, cut) = trim_words(strip_tags(html), limit)
+    let safe = escape_text_keeping_entities(words)
+    if cut { safe.push("&hellip;") }
+    safe
+}
+
+/// `text` percent-encoded as one URL path segment.
+pub fn encode_segment(text: str) -> str {
+    let out: str = ""
+    std.url.encode_component(mut out, text)
+    out
+}
+
+/// `path` percent-encoded segment by segment, keeping the `/` separators.
+priv fn encode_path(path: str) -> str {
+    let out: str = ""
+    let parts = path.split("/")
+    for k in 0..parts.len() {
+        if k > 0 { out.push("/") }
+        std.url.encode_component(mut out, parts[k])
+    }
+    out
+}
+
+/// Schemes a link may use; anything else (`javascript:`, `data:`, ...) is dropped.
+const SAFE_SCHEMES: [str; 7] = ["http", "https", "mailto", "tel", "sms", "ftp", "ftps"]
+
+/// `url` with control characters and spaces removed, or `""` when it names a scheme outside
+/// `SAFE_SCHEMES`. Relative URLs, fragments and query strings pass through.
+pub fn safe_url(url: str) -> str {
+    let clean = std.bytes.Bytes.with_capacity(url.len())
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b > ' ' && b != 127 { clean.push_byte(b) }
+    }
+    let out = finish(clean)
+    for i in 0..out.len() {
+        let b = out.byte(i)
+        if b == '/' || b == '?' || b == '#' { return out }
+        if b == ':' {
+            for allowed in SAFE_SCHEMES {
+                if i == allowed.len() && has_at_fold(out, 0, allowed) { return out }
+            }
+            return ""
+        }
+    }
+    out
+}
+
+/// The space-separated CSS classes in `raw` reduced to `[A-Za-z0-9_-]`, empty ones dropped.
+priv fn clean_classes(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let pending = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' {
+            if pending { out.push_byte(' ') }
+            pending = false
+            out.push_byte(b)
+        } else if is_space(b) {
+            pending = !out.is_empty()
+        }
+    }
+    finish(out)
+}

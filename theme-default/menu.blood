@@ -1,0 +1,185 @@
+/// Navigation: menus assigned to theme locations, resolved to links through core permalinks,
+/// with a published-pages fallback for the primary location. Menus render two levels: top-level
+/// items and one nested list of children (deeper items join their top-level ancestor's list).
+namespace bloodpress.theme.default
+
+/// Most pages the fallback navigation lists.
+const FALLBACK_PAGE_LIMIT: i64 = 100
+
+/// Parent links followed when looking for an item's top-level ancestor.
+const MAX_MENU_DEPTH: u64 = 32
+
+/// A resolved navigation link. `label` and `href` are raw text, escaped when printed; an empty
+/// `href` renders as a plain label.
+@derive(Eq, Show)
+pub struct NavLink {
+    pub label: str
+    pub href: str
+    pub target: str = ""
+    pub classes: str = ""
+}
+
+/// A top-level link and the links nested under it.
+@derive(Eq, Show)
+pub struct NavGroup {
+    pub link: NavLink
+    pub children: Vec<NavLink> = []
+}
+
+/// A link with its place in the source hierarchy, before grouping.
+@derive(Eq, Show)
+priv struct NavNode {
+    id: i64
+    parent_id: i64
+    link: NavLink
+}
+
+/// The primary navigation: the menu at location `primary`, or the published pages when no
+/// menu is assigned there.
+pub fn primary_nav() -> Vec<NavGroup> needs { sql.Db } fails { sql.Error } {
+    let items = bloodpress.core.menu_at("primary")?
+    if items.is_empty() { return page_nav()? }
+    menu_nav(items)?
+}
+
+/// The footer navigation: the menu at location `footer`, else `footer_menu`; empty when neither
+/// has one.
+pub fn footer_nav() -> Vec<NavGroup> needs { sql.Db } fails { sql.Error } {
+    let items = bloodpress.core.menu_at("footer")?
+    if items.is_empty() { items = bloodpress.core.menu_at("footer_menu")? }
+    menu_nav(items)?
+}
+
+/// `items` resolved and grouped. Items whose object is gone or unpublished are dropped.
+priv fn menu_nav(items: Vec<bloodpress.core.MenuItem>) -> Vec<NavGroup> needs { sql.Db } fails { sql.Error } {
+    let nodes: Vec<NavNode> = []
+    for item in items {
+        if resolve_menu_item(item)? is .Some(link) {
+            nodes.push(NavNode { id: item.id, parent_id: item.parent_id, link })
+        }
+    }
+    group_nodes(nodes)
+}
+
+/// The link a menu item points to. Post, page, category and tag items link to their object's
+/// permalink and fall back to its title; custom links keep their URL with unsafe schemes removed.
+priv fn resolve_menu_item(item: bloodpress.core.MenuItem) -> Option<NavLink> needs { sql.Db } fails { sql.Error } {
+    let href: str = ""
+    let fallback: str = ""
+    if item.object_kind == "post" || item.object_kind == "page" {
+        let .Some(p) = bloodpress.core.post(item.object_id)? else { return .None }
+        if p.status != "publish" { return .None }
+        href = bloodpress.core.post_permalink(p)?
+        fallback = p.title.clone()
+    } else if item.object_kind == "category" || item.object_kind == "post_tag" {
+        let .Some(t) = bloodpress.core.term(item.object_id)? else { return .None }
+        href = bloodpress.core.term_permalink(t)?
+        fallback = t.name.clone()
+    } else {
+        href = safe_url(item.url)
+    }
+    let label = if item.title.trim().is_empty() { fallback.trim() } else { item.title.trim() }
+    if label.is_empty() { label = if href.is_empty() { "Untitled" } else { href.clone() } }
+    .Some(NavLink { label, href, target: item.target.trim(), classes: clean_classes(item.classes) })
+}
+
+/// Published pages ordered by `menu_order`, then title, as navigation.
+priv fn page_nav() -> Vec<NavGroup> needs { sql.Db } fails { sql.Error } {
+    let pages = bloodpress.core.posts(bloodpress.core.PostQuery { kind: "page", limit: FALLBACK_PAGE_LIMIT })?
+    pages.sort_by { a, b => if a.menu_order != b.menu_order { a.menu_order.cmp(b.menu_order) } else { std.text.cmp(a.title, b.title) } }
+    let nodes: Vec<NavNode> = []
+    for p in pages {
+        let href = bloodpress.core.post_permalink(p)?
+        let label = if p.title.trim().is_empty() { "Untitled" } else { p.title.trim() }
+        nodes.push(NavNode { id: p.id, parent_id: p.parent_id, link: NavLink { label, href } })
+    }
+    group_nodes(nodes)
+}
+
+/// Groups `nodes` (in display order) under their top-level ancestors. A node whose parent is
+/// not in `nodes` is top-level; a parent cycle also ends at a top-level node.
+priv fn group_nodes(nodes: Vec<NavNode>) -> Vec<NavGroup> {
+    let parent_of: Map<i64, i64> = Map.new()
+    for n in nodes {
+        parent_of.insert(n.id, n.parent_id)
+    }
+    let groups: Vec<NavGroup> = []
+    let group_of: Map<i64, u64> = Map.new()
+    for n in nodes {
+        if top_ancestor(parent_of, n.id) == n.id {
+            group_of.insert(n.id, groups.len())
+            groups.push(NavGroup { link: n.link.clone() })
+        }
+    }
+    for n in nodes {
+        let root = top_ancestor(parent_of, n.id)
+        if root == n.id { continue }
+        if group_of.lookup(root) is .Some(index) {
+            groups[index].children.push(n.link.clone())
+        } else {
+            groups.push(NavGroup { link: n.link.clone() })
+        }
+    }
+    groups
+}
+
+/// The top-level ancestor of `id` within `parent_of`, following at most `MAX_MENU_DEPTH` links.
+priv fn top_ancestor(parent_of: Map<i64, i64>, id: i64) -> i64 {
+    let current = id
+    let steps: u64 = 0
+    while steps < MAX_MENU_DEPTH {
+        let parent = parent_of.lookup(current) ?? 0
+        if parent == 0 || parent == current || !parent_of.contains(parent) { return current }
+        current = parent
+        steps += 1
+    }
+    current
+}
+
+/// A `<nav>` landmark listing `groups`, or `""` when there is nothing to list. The link whose
+/// href equals `current_path` gets `aria-current="page"`.
+pub fn nav_html(groups: Vec<NavGroup>, label: str, class: str, current_path: str) -> str {
+    if groups.is_empty() { return "" }
+    let html: str = "<nav class=\"${bloodpress.core.escape_html(class)}\" aria-label=\"${bloodpress.core.escape_html(label)}\"><ul class=\"menu\">"
+    for g in groups {
+        let item_classes: str = "menu-item"
+        if !g.children.is_empty() { item_classes.push(" has-children") }
+        if !g.link.classes.is_empty() { item_classes.push(" ${g.link.classes}") }
+        if child_is_current(g.children, current_path) { item_classes.push(" current-ancestor") }
+        html.push("<li class=\"$item_classes\">")
+        html.push(link_html(g.link, current_path))
+        if !g.children.is_empty() {
+            html.push("<ul class=\"sub-menu\">")
+            for child in g.children {
+                let child_classes: str = "menu-item"
+                if !child.classes.is_empty() { child_classes.push(" ${child.classes}") }
+                html.push("<li class=\"$child_classes\">${link_html(child, current_path)}</li>")
+            }
+            html.push("</ul>")
+        }
+        html.push("</li>")
+    }
+    html.push("</ul></nav>")
+    html
+}
+
+priv fn child_is_current(children: Vec<NavLink>, current_path: str) -> bool {
+    for c in children {
+        if !c.href.is_empty() && c.href == current_path { return true }
+    }
+    false
+}
+
+/// One link (or a plain label when it has no href), with `target`/`rel` for new-window links.
+priv fn link_html(link: NavLink, current_path: str) -> str {
+    let label = bloodpress.core.escape_html(link.label)
+    if link.href.is_empty() { return "<span class=\"menu-label\">$label</span>" }
+    let attrs: str = " href=\"${bloodpress.core.escape_html(link.href)}\""
+    if link.href == current_path { attrs.push(" aria-current=\"page\"") }
+    let target = clean_classes(link.target)
+    if !target.is_empty() && !target.contains(" ") {
+        attrs.push(" target=\"$target\"")
+        if target == "_blank" { attrs.push(" rel=\"noopener\"") }
+    }
+    "<a$attrs>$label</a>"
+}

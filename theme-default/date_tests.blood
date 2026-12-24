@@ -1,0 +1,57 @@
+namespace bloodpress.theme.default
+
+priv fn may_first() -> Stamp {
+    parse_stamp("2026-05-01 09:30:05", "2026-05-01 06:30:05") ?? Stamp { year: 0, month: 1, day: 1, hour: 0, minute: 0, second: 0 }
+}
+
+test "parse_stamp reads the local time and the offset to UTC" {
+    let s = may_first()
+    assert s.year == 2026 && s.month == 5 && s.day == 1
+    assert s.hour == 9 && s.minute == 30 && s.second == 5
+    assert s.offset_seconds == 10800
+    assert parse_stamp("2026-05-01 09:30:05", "") is .Some(t) && t.offset_seconds == 0
+}
+
+test "parse_stamp refuses zero, impossible and malformed dates" {
+    assert parse_stamp("0000-00-00 00:00:00", "") is .None
+    assert parse_stamp("2026-02-30 10:00:00", "") is .None
+    assert parse_stamp("2026-13-01 10:00:00", "") is .None
+    assert parse_stamp("2026-05-01", "") is .None
+    assert parse_stamp("", "") is .None
+    assert parse_stamp("2024-02-29 10:00:00", "") is .Some(_)
+}
+
+test "format_stamp matches PHP date for common WordPress formats" {
+    let s = may_first()
+    assert format_stamp(s, DEFAULT_DATE_FORMAT) == "May 1, 2026"
+    assert format_stamp(s, "d/m/Y H:i") == "01/05/2026 09:30"
+    assert format_stamp(s, "D, jS M y g:i a") == "Fri, 1st May 26 9:30 am"
+    assert format_stamp(s, "l N w z W t L o B") == "Friday 5 5 120 18 31 0 2026 312"
+    assert format_stamp(s, "c") == "2026-05-01T09:30:05+03:00"
+    assert format_stamp(s, "r") == "Fri, 01 May 2026 09:30:05 +0300"
+    assert format_stamp(s, "U") == "1777617005"
+    assert format_stamp(s, "O P p Z") == "+0300 +03:00 +03:00 10800"
+}
+
+test "format_stamp escapes with backslash and keeps other text" {
+    let s = may_first()
+    assert format_stamp(s, "\\Y\\e\\s Y") == "Yes 2026"
+    assert format_stamp(s, "j \\d\\e F") == "1 de May"
+    assert format_stamp(s, "Y年n月j日") == "2026年5月1日"
+    assert format_stamp(s, "\\年") == "年"
+    assert format_stamp(s, "<Y>") == "<2026>"
+    assert format_stamp(s, "") == ""
+}
+
+test "ISO weeks and years at year boundaries" {
+    let new_year = parse_stamp("2027-01-01 00:00:00", "2027-01-01 00:00:00") ?? may_first()
+    assert format_stamp(new_year, "W o z N D jS c p") == "53 2026 0 5 Fri 1st 2027-01-01T00:00:00+00:00 Z"
+    let late = parse_stamp("2024-12-30 23:59:59", "2024-12-31 05:29:59") ?? may_first()
+    assert format_stamp(late, "W o L t jS g A h c") == "01 2025 1 31 30th 11 PM 11 2024-12-30T23:59:59-05:30"
+    let eve = parse_stamp("2026-12-31 12:00:00", "") ?? may_first()
+    assert format_stamp(eve, "W o z S") == "53 2026 364 st"
+}
+
+test "iso_datetime suits a time element" {
+    assert iso_datetime(may_first()) == "2026-05-01T09:30:05+03:00"
+}

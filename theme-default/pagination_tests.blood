@@ -1,0 +1,52 @@
+namespace bloodpress.theme.default
+
+test "paged_path keeps page one on the base path" {
+    assert bloodpress.core.paged_permalink("/", 1) == "/"
+    assert bloodpress.core.paged_permalink("/", 0) == "/"
+    assert bloodpress.core.paged_permalink("/", 2) == "/page/2/"
+    assert bloodpress.core.paged_permalink("/category/news/", 7) == "/category/news/page/7/"
+}
+
+test "a single page has no pager" {
+    assert pagination("/", 1, 1) == ""
+    assert pagination("/", 1, 0) == ""
+}
+
+test "the first page has next but no previous link" {
+    let html = pagination("/tag/x/", 1, 3)
+    assert !html.contains("rel=\"prev\"")
+    assert html.contains("<a class=\"page-link page-next\" rel=\"next\" href=\"/tag/x/page/2/\">")
+    assert html.contains("aria-current=\"page\"><span class=\"screen-reader-text\">Page </span>1</span>")
+    assert html.contains("href=\"/tag/x/page/3/\"")
+    assert html.contains("aria-label=\"Pagination\"")
+}
+
+test "the last page has previous but no next link" {
+    let html = pagination("/", 3, 3)
+    assert html.contains("<a class=\"page-link page-prev\" rel=\"prev\" href=\"/page/2/\">")
+    assert !html.contains("rel=\"next\"")
+    assert html.contains("href=\"/\"><span class=\"screen-reader-text\">Page </span>1</a>")
+}
+
+test "long pagers collapse distant pages into gaps" {
+    assert pager_numbers(1, 1) == [1]
+    assert pager_numbers(1, 10) == [1, 2, 3, 0, 10]
+    assert pager_numbers(6, 12) == [1, 0, 4, 5, 6, 7, 8, 0, 12]
+    assert pager_numbers(10, 10) == [1, 0, 8, 9, 10]
+    assert pager_numbers(4, 10) == [1, 2, 3, 4, 5, 6, 0, 10]
+    let html = pagination("/", 6, 12)
+    assert html.contains("page-gap")
+}
+
+test "out-of-range pages are clamped" {
+    let html = pagination("/", 99, 3)
+    assert html.contains("aria-current=\"page\"><span class=\"screen-reader-text\">Page </span>3</span>")
+    assert !html.contains("rel=\"next\"")
+    let low = pagination("/", -4, 3)
+    assert low.contains("aria-current=\"page\"><span class=\"screen-reader-text\">Page </span>1</span>")
+}
+
+test "pager links escape the base path" {
+    let html = pagination("/search/%3Cb%3E\"/", 1, 2)
+    assert html.contains("href=\"/search/%3Cb%3E&quot;/page/2/\"")
+}
