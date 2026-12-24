@@ -1,0 +1,108 @@
+/// Static files: theme assets, uploads and (optionally) core WordPress assets, each served from a
+/// configured directory under a fixed URL prefix. Only listed file extensions are served, so the
+/// theme's PHP sources, logs and dotfiles never leave the disk.
+namespace bloodpress.web
+
+
+priv const ASSET_CACHE: str = "public, max-age=604800"
+priv const UPLOAD_CACHE: str = "public, max-age=2592000"
+
+priv const ASSET_EXTENSIONS: [str; 16] = ["css", "js", "mjs", "map", "png", "jpg", "jpeg", "gif", "webp", "avif", "svg", "ico", "woff", "woff2", "ttf", "otf"]
+priv const UPLOAD_EXTENSIONS: [str; 15] = ["png", "jpg", "jpeg", "gif", "webp", "avif", "svg", "ico", "bmp", "pdf", "mp4", "webm", "mp3", "ogg", "vtt"]
+
+/// Which directory a static prefix maps to.
+@derive(Copy, Eq, Show)
+pub enum Mount {
+    Theme
+    Uploads
+    WpIncludes
+}
+
+/// The mount whose configured prefix starts `path`, with the raw sub-path after it. A mount whose
+/// prefix is empty or does not end in `/` never matches.
+pub fn match_mount(path: str, cfg: Config) -> Option<(Mount, str)> {
+    if mount_rest(path, cfg.theme_prefix) is .Some(rest) { return .Some((.Theme, rest)) }
+    if mount_rest(path, cfg.uploads_prefix) is .Some(rest) { return .Some((.Uploads, rest)) }
+    if mount_rest(path, cfg.wp_includes_prefix) is .Some(rest) { return .Some((.WpIncludes, rest)) }
+    .None
+}
+
+priv fn mount_rest(path: str, prefix: str) -> Option<str> {
+    if prefix.is_empty() || !prefix.ends_with("/") || !path.starts_with(prefix) { return .None }
+    .Some(path[prefix.len()..].clone())
+}
+
+/// Serves `rest` (the raw sub-path after the mount prefix) from the mount's directory: `400` for a
+/// sub-path that is malformed or tries to leave the directory, `404` for a missing file, an
+/// unlisted extension or an unconfigured mount, `405` for methods other than GET and HEAD, `413`
+/// above `Config.max_static_bytes`.
+pub fn serve_static(mount: Mount, rest: str, req: http.Request, cfg: Config) -> http.Response needs { std.sys.Fs } {
+    let dir = match mount {
+        .Theme => cfg.theme_dir.clone(),
+        .Uploads => cfg.uploads_dir.clone(),
+        .WpIncludes => cfg.wp_includes_dir.clone(),
+    }
+    if dir.is_empty() { return http.Response.status(404) }
+    let .Some(name) = static_file_name(rest) else { return http.Response.status(400) }
+    let ext = extension(name)
+    let allowed = match mount {
+        .Uploads => contains(UPLOAD_EXTENSIONS, ext),
+        _ => contains(ASSET_EXTENSIONS, ext),
+    }
+    if !allowed { return http.Response.status(404) }
+    let cache = match mount {
+        .Uploads => UPLOAD_CACHE,
+        _ => ASSET_CACHE,
+    }
+    let options = http.FileOptions {
+        index: .None,
+        cache_control: .Some(cache),
+        symlinks: .Forbid,
+        redirect_trailing_slash: false,
+        max_buffered_bytes: cfg.max_static_bytes,
+    }
+    http.serve_file(std.path.OsPath.from_str(dir), rest, req, options)
+}
+
+/// The decoded final segment of a static sub-path when every segment is a plain file or
+/// directory name: non-empty, no dot segments, no leading `.`, no separators, control bytes or
+/// NUL after decoding, and no trailing `/`.
+pub fn static_file_name(rest: str) -> Option<str> {
+    if rest.is_empty() || rest.len() > MAX_PATH_BYTES || rest.ends_with("/") || rest.starts_with("/") { return .None }
+    let .Some(target) = (try parse_target("/$rest")).ok() else { return .None }
+    if target.segments.is_empty() { return .None }
+    let empty_segment = target.segments.len() != rest.split("/").len()
+    if empty_segment { return .None }
+    for s in target.segments {
+        if s.starts_with(".") { return .None }
+    }
+    target.segments.get_cloned(target.segments.len() - 1)
+}
+
+/// The lowercase extension of file name `name`, or empty.
+pub fn extension(name: str) -> str {
+    let dot = name.len()
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' {
+            dot = i
+            break
+        }
+    }
+    if dot >= name.len() { return "" }
+    let out = std.bytes.Bytes.with_capacity(name.len() - dot)
+    for j in dot + 1..name.len() {
+        let c = name.byte(j)
+        if c >= 0x80 { return "" }
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn contains(list: [str], s: str) -> bool {
+    for item in list {
+        if item == s { return true }
+    }
+    false
+}

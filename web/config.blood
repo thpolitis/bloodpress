@@ -1,0 +1,46 @@
+/// Deployment settings the public site needs that do not live in the database: where static
+/// files come from and the absolute URL feeds advertise. The program provides them as a service
+/// so tests can swap directories without touching globals.
+namespace bloodpress.web
+
+/// The largest static file served (whole files are buffered); bigger files get `413`.
+pub const DEFAULT_MAX_STATIC_BYTES: u64 = 33_554_432
+
+pub const DEFAULT_THEME_PREFIX: str = "/theme/"
+pub const DEFAULT_UPLOADS_PREFIX: str = "/wp-content/uploads/"
+pub const DEFAULT_WP_INCLUDES_PREFIX: str = "/wp-includes/"
+
+/// Settings for one running site.
+@derive(Eq, Show)
+pub struct Config {
+    /// Absolute base URL without a trailing `/` (`http://127.0.0.1:8080`), used where a full URL
+    /// is required (feeds, robots.txt). Empty falls back to the `home` option.
+    pub site_url: str = ""
+    /// Directory served at `theme_prefix`. Empty disables the mount.
+    pub theme_dir: str = ""
+    /// URL prefix of the active theme's assets, ending in `/`.
+    pub theme_prefix: str = DEFAULT_THEME_PREFIX
+    /// Directory served at `uploads_prefix`. Empty disables the mount.
+    pub uploads_dir: str = ""
+    /// URL prefix of uploaded media, ending in `/` (`/app/uploads/` on Bedrock sites).
+    pub uploads_prefix: str = DEFAULT_UPLOADS_PREFIX
+    /// Directory served at `wp_includes_prefix`. Empty (the default) disables the mount.
+    pub wp_includes_dir: str = ""
+    /// URL prefix of core WordPress assets, ending in `/`.
+    pub wp_includes_prefix: str = DEFAULT_WP_INCLUDES_PREFIX
+    /// Path prefix owned by the admin, listed as disallowed in robots.txt. Empty lists nothing.
+    pub admin_prefix: str = ""
+    /// RSS `<language>` code.
+    pub language: str = "en"
+    pub max_static_bytes: u64 = DEFAULT_MAX_STATIC_BYTES
+}
+
+/// Supplies the site `Config`.
+pub service Settings {
+    fn config() -> Config;
+}
+
+/// A fixed `Config` chosen at startup.
+pub layer Settings.Fixed(move cfg: Config): Settings {
+    fn config() -> Config { cfg.clone() }
+}

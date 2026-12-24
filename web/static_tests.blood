@@ -1,0 +1,156 @@
+namespace bloodpress.web
+
+/// A theme directory with assets next to files that must never be served, and an uploads
+/// directory with one image. Returns `(theme_dir, uploads_dir)`.
+priv fn seed_static(root: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let theme = "$root/theme"
+    let uploads = "$root/uploads"
+    std.sys.Fs.make_dir_all("$theme/assets/fonts")?
+    std.sys.Fs.make_dir_all("$theme/functions")?
+    std.sys.Fs.make_dir_all("$uploads/2026/03")?
+    std.sys.Fs.write("$theme/style.css", std.bytes.of_str("body{color:red}"))?
+    std.sys.Fs.write("$theme/assets/fonts/body.woff2", std.bytes.of_str("wOF2font"))?
+    std.sys.Fs.write("$theme/functions.php", std.bytes.of_str("<?php echo 'secret';"))?
+    std.sys.Fs.write("$theme/functions/header.php", std.bytes.of_str("<?php"))?
+    std.sys.Fs.write("$theme/.env", std.bytes.of_str("DB_PASSWORD=x"))?
+    std.sys.Fs.write("$theme/package.json", std.bytes.of_str("{}"))?
+    std.sys.Fs.write("$theme/big.js", std.bytes.of_str("0123456789012345678901234567890123456789"))?
+    std.sys.Fs.write("$uploads/2026/03/photo.JPG", std.bytes.of_str("\u{FF}\u{D8}jpeg"))?
+    std.sys.Fs.write("$root/outside.css", std.bytes.of_str("outside"))?
+    std.sys.Fs.symlink("$root/outside.css", "$theme/linked.css")?
+    (theme, uploads)
+}
+
+priv fn static_config(theme: str, uploads: str) -> Config {
+    Config { theme_dir: theme.clone(), uploads_dir: uploads.clone(), max_static_bytes: 32 }
+}
+
+test "theme assets are served with content type and cache headers" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-static")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (theme, uploads) = seed_static(tmp.path())?
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move static_config(theme, uploads)), std.Log.Null, Site } {
+            let css = http.call(.Get, "/theme/style.css")
+            assert css.status == 200
+            assert css.header("Content-Type") == .Some("text/css; charset=utf-8")
+            assert css.header("Cache-Control") == .Some("public, max-age=604800")
+            assert body_text(css) == "body{color:red}"
+            let font = http.call(.Get, "/theme/assets/fonts/body.woff2")
+            assert font.status == 200
+            assert font.header("Content-Type") == .Some("font/woff2")
+            let head = http.call(.Head, "/theme/style.css")
+            assert head.status == 200
+            assert head.body.len() == 15
+        }
+    }
+}
+
+test "uploads are served with a long cache lifetime and case-insensitive extensions" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-static")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (theme, uploads) = seed_static(tmp.path())?
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move static_config(theme, uploads)), std.Log.Null, Site } {
+            let img = http.call(.Get, "/wp-content/uploads/2026/03/photo.JPG")
+            assert img.status == 200
+            assert img.header("Content-Type") == .Some("image/jpeg")
+            assert img.header("Cache-Control") == .Some("public, max-age=2592000")
+            assert http.call(.Get, "/wp-content/uploads/2026/03/missing.jpg").status == 404
+        }
+    }
+}
+
+test "PHP sources, dotfiles, unlisted extensions and directories are never served" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-static")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (theme, uploads) = seed_static(tmp.path())?
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move static_config(theme, uploads)), std.Log.Null, Site } {
+            assert http.call(.Get, "/theme/functions.php").status == 404
+            assert http.call(.Get, "/theme/functions/header.php").status == 404
+            assert http.call(.Get, "/theme/package.json").status == 404
+            assert http.call(.Get, "/theme/.env").status == 400
+            assert http.call(.Get, "/theme/assets/").status == 400
+            assert http.call(.Get, "/theme/").status == 400
+            assert http.call(.Get, "/wp-content/uploads/2026/03/photo.php").status == 404
+        }
+    }
+}
+
+test "traversal attempts are refused" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-static")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (theme, uploads) = seed_static(tmp.path())?
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move static_config(theme, uploads)), std.Log.Null, Site } {
+            for path in [
+                "/theme/../outside.css",
+                "/theme/%2e%2e/outside.css",
+                "/theme/%2E%2E/outside.css",
+                "/theme/assets/%2e%2e/%2e%2e/outside.css",
+                "/theme/..%2foutside.css",
+                "/theme/..%5coutside.css",
+                "/theme/%00.css",
+                "/theme//etc/passwd.css",
+                "/wp-content/uploads/%2e%2e/theme/style.css",
+                "/wp-content/uploads/./2026/03/photo.JPG",
+            ] {
+                let r = http.call(.Get, path)
+                assert r.status == 400 || r.status == 404
+                assert body_text(r) != "outside"
+            }
+            let linked = http.call(.Get, "/theme/linked.css")
+            assert linked.status == 404
+        }
+    }
+}
+
+test "static_file_name refuses hostile sub-paths without touching the disk" {
+    assert static_file_name("style.css") == .Some("style.css")
+    assert static_file_name("assets/fonts/a%20b.woff2") == .Some("a b.woff2")
+    assert static_file_name("") == .None
+    assert static_file_name("../x.css") == .None
+    assert static_file_name("a/%2e%2e/x.css") == .None
+    assert static_file_name("a//x.css") == .None
+    assert static_file_name("/x.css") == .None
+    assert static_file_name("dir/") == .None
+    assert static_file_name(".htaccess") == .None
+    assert static_file_name("a/.git/config") == .None
+    assert static_file_name("a\\x.css") == .None
+    assert static_file_name("%00x.css") == .None
+    assert extension("a.b.CSS") == "css"
+    assert extension("noext") == ""
+    assert extension("trailing.") == ""
+}
+
+test "mounts follow the configured prefixes and the old defaults route like any other path" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-static")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (theme, uploads) = seed_static(tmp.path())?
+        let cfg = Config { theme_prefix: "/static/site-theme/", uploads_prefix: "/app/uploads/", ..static_config(theme, uploads) }
+        assert match_mount("/static/site-theme/style.css", cfg) == .Some((Mount.Theme, "style.css"))
+        assert match_mount("/app/uploads/2026/03/photo.JPG", cfg) == .Some((Mount.Uploads, "2026/03/photo.JPG"))
+        assert match_mount("/theme/style.css", cfg) == .None
+        assert match_mount("/static/site-theme", cfg) == .None
+        assert match_mount("/x/", Config { theme_prefix: "", uploads_prefix: "/x", wp_includes_prefix: "/x/" }) == .Some((Mount.WpIncludes, ""))
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move cfg), std.Log.Null, Site } {
+            assert body_text(http.call(.Get, "/static/site-theme/style.css")) == "body{color:red}"
+            assert http.call(.Get, "/app/uploads/2026/03/photo.JPG").status == 200
+        }
+    }
+}
+
+test "oversized files get 413, unconfigured mounts and other methods are refused" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-static")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (theme, uploads) = seed_static(tmp.path())?
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move static_config(theme, uploads)), std.Log.Null, Site } {
+            assert http.call(.Get, "/theme/big.js").status == 413
+            assert http.call(.Get, "/wp-includes/css/dist/block-library/theme.min.css").status == 404
+            assert http.call(.Post, "/theme/style.css", "", "x").status == 405
+        }
+    }
+}

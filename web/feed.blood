@@ -1,0 +1,156 @@
+/// RSS 2.0 feeds for the home page and for category, tag and author archives. Every value is
+/// XML-escaped and stripped of characters XML 1.0 forbids, so imported content cannot break the
+/// document.
+namespace bloodpress.web
+
+/// What a feed lists.
+@derive(Eq, Show)
+pub struct FeedSpec {
+    /// Channel title (`<blogname> » <archive name>`).
+    pub title: str
+    /// Site-relative path of the archive the feed mirrors.
+    pub archive_path: str
+    /// Site-relative path of the feed itself.
+    pub feed_path: str
+    pub description: str = ""
+}
+
+/// Words kept by the generated `<description>` when a post has no excerpt (WordPress's default).
+priv const EXCERPT_WORDS: u64 = 55
+
+/// An RSS 2.0 document for `posts`, with absolute links under `site_url`.
+pub fn render_feed(spec: FeedSpec, posts: Vec<bloodpress.core.Post>, site_url: str, language: str) -> str needs { sql.Db } fails { sql.Error } {
+    let out = std.bytes.Bytes.with_capacity(4096 + posts.len() * 4096)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<rss version=\"2.0\" xmlns:content=\"http://purl.org/rss/1.0/modules/content/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:atom=\"http://www.w3.org/2005/Atom\">\n<channel>\n")
+    push_element(mut out, "title", spec.title)
+    out.push_str("<atom:link href=\"")
+    push_xml_text(mut out, "$site_url${spec.feed_path}")
+    out.push_str("\" rel=\"self\" type=\"application/rss+xml\"/>\n")
+    push_element(mut out, "link", "$site_url${spec.archive_path}")
+    push_element(mut out, "description", spec.description)
+    if posts.get_view(0) is .Some(newest) {
+        push_element(mut out, "lastBuildDate", rfc822(newest.modified_at, newest.published_at))
+    }
+    push_element(mut out, "language", language)
+    out.push_str("<generator>bloodpress</generator>\n")
+    for p in posts {
+        push_item(mut out, p, site_url)?
+    }
+    out.push_str("</channel>\n</rss>\n")
+    out.to_str() ?? ""
+}
+
+priv fn push_item(mut out: std.bytes.Bytes, p: bloodpress.core.Post, site_url: str) needs { sql.Db } fails { sql.Error } {
+    let link = "$site_url${bloodpress.core.post_permalink(p)?}"
+    out.push_str("<item>\n")
+    push_element(mut out, "title", p.title)
+    push_element(mut out, "link", link)
+    if bloodpress.core.user(p.author_id)? is .Some(u) {
+        push_element(mut out, "dc:creator", u.display_name)
+    }
+    push_element(mut out, "pubDate", rfc822(p.published_at, ""))
+    for t in bloodpress.core.post_terms(p.id, "category")? {
+        push_element(mut out, "category", t.name)
+    }
+    for t in bloodpress.core.post_terms(p.id, "post_tag")? {
+        push_element(mut out, "category", t.name)
+    }
+    out.push_str("<guid isPermaLink=\"false\">")
+    push_xml_text(mut out, if p.guid.is_empty() { link } else { p.guid.clone() })
+    out.push_str("</guid>\n")
+    let summary = if p.excerpt.trim().is_empty() { plain_excerpt(p.content, EXCERPT_WORDS) } else { p.excerpt.clone() }
+    push_element(mut out, "description", summary)
+    push_element(mut out, "content:encoded", p.content)
+    out.push_str("</item>\n")
+}
+
+priv fn push_element(mut out: std.bytes.Bytes, name: str, text: str) {
+    out.push_str("<$name>")
+    push_xml_text(mut out, text)
+    out.push_str("</$name>\n")
+}
+
+/// Appends `text` escaped for XML character data and attribute values: `& < > " '` become
+/// entities, and code points XML 1.0 forbids (C0 controls other than tab, LF and CR, U+FFFE,
+/// U+FFFF) are dropped.
+pub fn push_xml_text(mut out: std.bytes.Bytes, text: str) {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        if c == '&' {
+            out.push_str("&amp;")
+        } else if c == '<' {
+            out.push_str("&lt;")
+        } else if c == '>' {
+            out.push_str("&gt;")
+        } else if c == '"' {
+            out.push_str("&quot;")
+        } else if c == '\'' {
+            out.push_str("&apos;")
+        } else if c < ' ' && c != '\t' && c != '\n' && c != '\r' {
+            // dropped: not an XML 1.0 character
+        } else if c == 0xEF && i + 2 < n && text.byte(i + 1) == 0xBF && (text.byte(i + 2) == 0xBE || text.byte(i + 2) == 0xBF) {
+            i += 2
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+}
+
+/// `text` escaped by `push_xml_text`.
+pub fn xml_escape(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16)
+    push_xml_text(mut out, text)
+    out.to_str() ?? ""
+}
+
+/// The first `max_words` words of `html` with tags removed, ending in ` [&hellip;]` when cut,
+/// like WordPress's generated excerpt.
+pub fn plain_excerpt(html: str, max_words: u64) -> str {
+    let words: Vec<str> = []
+    let word: str = ""
+    let in_tag = false
+    let truncated = for c in html.chars() {
+        if in_tag {
+            if c == '>' { in_tag = false }
+            continue
+        }
+        if c == '<' { in_tag = true }
+        if c == '<' || c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+            if !word.is_empty() {
+                if words.len() == max_words { break true }
+                words.push(std.mem.take(mut word))
+            }
+            continue
+        }
+        std.text.push_char(mut word, c)
+    } else {
+        false
+    }
+    if !word.is_empty() && !truncated {
+        if words.len() < max_words { words.push(word) } else { truncated = true }
+    }
+    let out = std.text.join(words, " ")
+    if truncated { out.push(" [&hellip;]") }
+    out
+}
+
+/// `utc` (`YYYY-MM-DD HH:MM:SS`, UTC) as an RFC 822 date, or `fallback` read the same way when
+/// `utc` is unusable, or the Unix epoch when both are.
+priv fn rfc822(utc: str, fallback: str) -> str {
+    if parse_utc(utc) is .Some(t) { return http.format_date(t) }
+    if parse_utc(fallback) is .Some(t) { return http.format_date(t) }
+    http.format_date(std.time.Timestamp { ns: 0 })
+}
+
+priv fn parse_utc(s: str) -> Option<std.time.Timestamp> {
+    if s.len() != 19 || s.starts_with("0000") { return .None }
+    for i in 0..19 {
+        if s.byte(i) >= 0x80 { return .None }
+    }
+    let iso = "${s[0..10]}T${s[11..19]}Z"
+    (try std.time.parse_rfc3339(iso)).ok()
+}

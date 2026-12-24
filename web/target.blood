@@ -1,0 +1,91 @@
+/// Request-path validation and decoding. Every byte of a request path is untrusted: this is the
+/// only place raw paths are split and percent-decoded, and it refuses anything that could reach
+/// the filesystem or the database in a surprising shape.
+namespace bloodpress.web
+
+/// The longest request path answered; longer ones get `414`.
+pub const MAX_PATH_BYTES: u64 = 2048
+/// The most path segments answered; deeper paths get `404`.
+pub const MAX_SEGMENTS: u64 = 32
+/// The longest query string read.
+pub const MAX_QUERY_BYTES: u64 = 2048
+
+/// A request the site refuses before routing, with the status to answer.
+@derive(Copy, Eq, Show)
+pub struct BadRequest {
+    pub status: u16 = 400
+}
+
+/// A request path split into percent-decoded, non-empty segments.
+@derive(Eq, Show)
+pub struct Target {
+    pub segments: Vec<str> = []
+    pub trailing_slash: bool = false
+    /// The raw path had empty segments (`//`) that were dropped.
+    pub collapsed: bool = false
+}
+
+/// Splits and decodes the raw path `raw` (no query). Fails with `414` when it is longer than
+/// `MAX_PATH_BYTES`, `404` past `MAX_SEGMENTS`, and `400` when it does not start with `/`, holds
+/// control bytes, spaces or backslashes, has a bad `%` escape, decodes to invalid UTF-8, or has a
+/// segment that decodes to `.`, `..`, or contains `/`, `\` or a control byte.
+pub fn parse_target(raw: str) -> Target fails { BadRequest } {
+    let n = raw.len()
+    if n > MAX_PATH_BYTES { fail BadRequest { status: 414 } }
+    if n == 0 || raw.byte(0) != '/' { fail BadRequest {} }
+    for i in 0..n {
+        let c = raw.byte(i)
+        if c <= ' ' || c == 0x7F || c == '\\' { fail BadRequest {} }
+    }
+    let segments: Vec<str> = []
+    let collapsed = false
+    let at: u64 = 1
+    while at < n {
+        let end: u64 = raw.find_from("/", at) ?? n
+        if end == at { collapsed = true }
+        if end > at {
+            if segments.len() >= MAX_SEGMENTS { fail BadRequest { status: 404 } }
+            let raw_segment: view str = raw[at..end]
+            segments.push(decode_segment(raw_segment)?)
+        }
+        at = end + 1
+    }
+    Target { segments, trailing_slash: n > 1 && raw.byte(n - 1) == '/', collapsed }
+}
+
+/// One percent-decoded path segment, refusing dot segments, separators and control bytes.
+pub fn decode_segment(raw: str) -> str fails { BadRequest } {
+    let out: str = ""
+    std.url.decode_segment(raw, mut out) catch {
+        std.Malformed { .. } => fail BadRequest {},
+    }
+    if !std.bytes.is_valid_utf8(out) || out == "." || out == ".." { fail BadRequest {} }
+    for i in 0..out.len() {
+        let c = out.byte(i)
+        if c < ' ' || c == 0x7F || c == '/' || c == '\\' { fail BadRequest {} }
+    }
+    out
+}
+
+/// The canonical spelling of `t`: segments re-encoded by `encode_segment`, with the trailing `/`
+/// kept when the request had one.
+pub fn Target.normalized(t: Target) -> str {
+    if t.segments.is_empty() { return "/" }
+    let out: str = ""
+    for s in t.segments {
+        out.push("/")
+        out.push(bloodpress.core.encode_segment(s))
+    }
+    if t.trailing_slash { out.push("/") }
+    out
+}
+
+/// The segments `from..to` of `t` joined by `/`, each re-encoded by `encode_segment`.
+pub fn Target.joined(t: Target, from: u64, to: u64) -> str {
+    let out: str = ""
+    for i in from..to {
+        if i > from { out.push("/") }
+        out.push(bloodpress.core.encode_segment(t.segments[i]))
+    }
+    out
+}

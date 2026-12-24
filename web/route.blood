@@ -1,0 +1,241 @@
+/// Pure planning of a decoded request path into the routes it may mean, driven by the site's
+/// `UrlScheme` the way WordPress's rewrite rules are driven by `permalink_structure`,
+/// `category_base` and `tag_base`. Slugs and paths in a `Route` are in stored form
+/// (`encode_segment`); the search query is text.
+namespace bloodpress.web
+
+/// The permalink structure WordPress and `bloodpress.core.post_permalink` use when the
+/// `permalink_structure` option is empty.
+pub const DEFAULT_PERMALINK_STRUCTURE: str = "/%postname%/"
+
+/// A site's URL scheme, built from its options by `url_scheme`.
+@derive(Eq, Show)
+pub struct UrlScheme {
+    /// The compiled `permalink_structure`; `.None` when it cannot identify a post.
+    pub post: Option<Permastruct> = .None
+    /// The compiled `bp_previous_permalink_structure`, whose URLs redirect to the current ones.
+    pub previous: Option<Permastruct> = .None
+    /// Decoded segments of the category archive base.
+    pub category_base: Vec<str> = [DEFAULT_CATEGORY_BASE]
+    /// Decoded segments of the tag archive base.
+    pub tag_base: Vec<str> = [DEFAULT_TAG_BASE]
+}
+
+/// The raw option values a `UrlScheme` is built from; empty means unset.
+@derive(Eq, Show)
+pub struct PermalinkOptions {
+    pub permalink_structure: str = ""
+    pub category_base: str = ""
+    pub tag_base: str = ""
+    /// `bp_previous_permalink_structure`: the structure old links were published under.
+    pub previous_structure: str = ""
+}
+
+/// The scheme for raw option values. Empty values take WordPress's defaults; a previous structure
+/// equal to the current one is ignored.
+pub fn url_scheme(options: PermalinkOptions) -> UrlScheme {
+    let given = options.permalink_structure.trim()
+    let current = if given.is_empty() { DEFAULT_PERMALINK_STRUCTURE } else { given }
+    let old = options.previous_structure.trim()
+    let previous: Option<Permastruct> = if old.is_empty() || old == current { .None } else { compile_structure(old) }
+    UrlScheme {
+        post: compile_structure(current),
+        previous,
+        category_base: base_segments(options.category_base, DEFAULT_CATEGORY_BASE),
+        tag_base: base_segments(options.tag_base, DEFAULT_TAG_BASE),
+    }
+}
+
+/// One thing a request path may ask for. A `page` of `0` means the page number was present but
+/// malformed or above `MAX_PAGE`.
+@derive(Eq, Show)
+pub enum Route {
+    /// `/` and `/page/<n>/`.
+    Home { page: i64 }
+    /// A post matched by the permalink structure, or by the previous one when `previous`.
+    Post { found: PermalinkMatch, previous: bool }
+    /// `/<category_base>/<path>/[page/<n>/]`.
+    Category { path: str, page: i64 }
+    /// `/<tag_base>/<slug>/[page/<n>/]`.
+    Tag { slug: str, page: i64 }
+    /// `/author/<slug>/[page/<n>/]`.
+    Author { slug: str, page: i64 }
+    /// `/search/<query>/[page/<n>/]`.
+    Search { query: str, page: i64 }
+    /// A (possibly nested) page by its full path, `[page/<n>/]` allowed.
+    Page { path: str, page: i64 }
+    /// `/feed/`.
+    SiteFeed
+    CategoryFeed { path: str }
+    TagFeed { slug: str }
+    AuthorFeed { slug: str }
+    /// `/robots.txt`.
+    Robots
+    /// A last guess for an unmatched path: content renamed from `slug` (`_wp_old_slug`), the only
+    /// page with `slug`, or the newest post with it.
+    SlugGuess { slug: str }
+    NotFound
+}
+
+/// The routes a path may mean, in the order they are tried. `primary` lists what the current
+/// scheme says the path is (WordPress's rewrite-rule order); `fallback` lists the guesses tried
+/// only when no primary route exists.
+@derive(Eq, Show)
+pub struct RoutePlan {
+    pub primary: Vec<Route> = []
+    pub fallback: Vec<Route> = []
+}
+
+/// The routes `t` may mean under `scheme`. Archive bases come first; when the post structure
+/// starts with free text (`/%postname%/`) pages are tried before posts, otherwise posts are tried
+/// before archives so a structure under an archive base (`/category/%category%/%postname%/`) wins
+/// over the looser archive match.
+pub fn plan_routes(t: Target, scheme: UrlScheme) -> RoutePlan {
+    let n = t.segments.len()
+    if n == 0 { return RoutePlan { primary: [.Home { page: 1 }] } }
+    if t.segments[0] == "robots.txt" {
+        let route: Route = if n == 1 && !t.trailing_slash { .Robots } else { .NotFound }
+        return RoutePlan { primary: [route] }
+    }
+    match archive_tail(t, 0) {
+        .Paged(page) => return RoutePlan { primary: [.Home { page }] },
+        .Feed => return RoutePlan { primary: [.SiteFeed] },
+        .Invalid => {},
+    }
+    let pages_first = if scheme.post is .Some(p) { p.pages_first() } else { false }
+    let primary: Vec<Route> = []
+    if pages_first {
+        push_archives(t, scheme, mut primary)
+        primary.push(page_candidate(t))
+        push_post(scheme.post, t, false, mut primary)
+    } else {
+        push_post(scheme.post, t, false, mut primary)
+        push_archives(t, scheme, mut primary)
+        primary.push(page_candidate(t))
+    }
+    let fallback: Vec<Route> = []
+    push_post(scheme.previous, t, true, mut fallback)
+    fallback.push(.SlugGuess { slug: bloodpress.core.encode_segment(t.segments[n - 1]) })
+    RoutePlan { primary, fallback }
+}
+
+/// A page number in `1..=MAX_PAGE`, or `0` for anything else.
+pub fn parse_page(s: str) -> i64 {
+    if s.is_empty() || s.len() > 6 || !is_digits(s) { return 0 }
+    let n = std.num.parse_i64(s) ?? 0
+    if n < 1 || n > MAX_PAGE { 0 } else { n }
+}
+
+/// A positive post ID written in at most 18 digits.
+pub fn parse_id(s: str) -> Option<i64> {
+    if s.is_empty() || s.len() > 18 || !is_digits(s) { return .None }
+    let n = std.num.parse_i64(s) ?? 0
+    if n > 0 { .Some(n) } else { .None }
+}
+
+pub fn is_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    !s.is_empty()
+}
+
+/// The decoded segments of an archive base option, or `[fallback]` when it is empty or does not
+/// decode.
+priv fn base_segments(raw: str, fallback: str) -> Vec<str> {
+    let parts = raw.split("/")
+    let segments: Vec<str> = []
+    for part in parts {
+        if part.is_empty() { continue }
+        let .Some(decoded) = (try decode_segment(part)).ok() else { return [fallback.clone()] }
+        segments.push(decoded)
+    }
+    if segments.is_empty() || segments.len() >= MAX_SEGMENTS { return [fallback.clone()] }
+    segments
+}
+
+priv fn push_post(structure: Option<Permastruct>, t: Target, previous: bool, mut routes: Vec<Route>) {
+    let .Some(p) = structure else { return }
+    if match_structure(p, t) is .Some(found) { routes.push(.Post { found, previous }) }
+}
+
+priv fn page_candidate(t: Target) -> Route {
+    let n = t.segments.len()
+    if n >= 3 && t.segments[n - 2] == PAGINATION_BASE {
+        return .Page { path: t.joined(0, n - 2), page: parse_page(t.segments[n - 1]) }
+    }
+    .Page { path: t.joined(0, n), page: 1 }
+}
+
+/// Category, tag, author and search archive routes for `t`.
+priv fn push_archives(t: Target, scheme: UrlScheme, mut routes: Vec<Route>) {
+    let n = t.segments.len()
+    if after_base(t, scheme.category_base) is .Some(from) {
+        if from < n { routes.push(category_route(t, from)) }
+    }
+    if after_base(t, scheme.tag_base) is .Some(from) {
+        if from < n {
+            let slug = bloodpress.core.encode_segment(t.segments[from])
+            match archive_tail(t, from + 1) {
+                .Paged(page) => routes.push(.Tag { slug, page }),
+                .Feed => routes.push(.TagFeed { slug }),
+                .Invalid => {},
+            }
+        }
+    }
+    if n >= 2 && t.segments[0] == AUTHOR_BASE {
+        let slug = bloodpress.core.encode_segment(t.segments[1])
+        match archive_tail(t, 2) {
+            .Paged(page) => routes.push(.Author { slug, page }),
+            .Feed => routes.push(.AuthorFeed { slug }),
+            .Invalid => {},
+        }
+    }
+    if n >= 2 && t.segments[0] == SEARCH_BASE {
+        if archive_tail(t, 2) is .Paged(page) {
+            routes.push(.Search { query: t.segments[1].replace("+", " "), page })
+        }
+    }
+}
+
+/// The category archive or feed whose path starts at segment `from`.
+priv fn category_route(t: Target, from: u64) -> Route {
+    let n = t.segments.len()
+    let k = n - from
+    if k >= 3 && t.segments[n - 2] == PAGINATION_BASE {
+        return .Category { path: t.joined(from, n - 2), page: parse_page(t.segments[n - 1]) }
+    }
+    if k >= 2 && t.segments[n - 1] == FEED_BASE { return .CategoryFeed { path: t.joined(from, n - 1) } }
+    if k >= 3 && t.segments[n - 2] == FEED_BASE && is_feed_type(t.segments[n - 1]) {
+        return .CategoryFeed { path: t.joined(from, n - 2) }
+    }
+    .Category { path: t.joined(from, n), page: 1 }
+}
+
+/// The index after `base` when `t` starts with its segments.
+priv fn after_base(t: Target, base: Vec<str>) -> Option<u64> {
+    if base.is_empty() || t.segments.len() < base.len() { return .None }
+    for i in 0..base.len() {
+        if t.segments[i] != base[i] { return .None }
+    }
+    .Some(base.len())
+}
+
+@derive(Copy)
+priv enum Tail {
+    Paged(i64)
+    Feed
+    Invalid
+}
+
+/// What follows an archive key at segment `from`: nothing, `page/<n>`, or a feed.
+priv fn archive_tail(t: Target, from: u64) -> Tail {
+    let k = t.segments.len() - from
+    if k == 0 { return .Paged(1) }
+    let head: view str = t.segments[from]
+    if k == 2 && head == PAGINATION_BASE { return .Paged(parse_page(t.segments[from + 1])) }
+    if k == 1 && head == FEED_BASE { return .Feed }
+    if k == 2 && head == FEED_BASE && is_feed_type(t.segments[from + 1]) { return .Feed }
+    .Invalid
+}

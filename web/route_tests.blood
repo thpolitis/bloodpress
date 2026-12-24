@@ -1,0 +1,238 @@
+namespace bloodpress.web
+
+priv const LEGACY_STRUCTURE: str = "/category/%category%/%postname%/%post_id%/"
+
+priv fn scheme_for(structure: str) -> UrlScheme {
+    url_scheme(PermalinkOptions { permalink_structure: structure.clone() })
+}
+
+priv fn plan_of(path: str, scheme: UrlScheme) -> RoutePlan fails { BadRequest } {
+    plan_routes(parse_target(path)?, scheme)
+}
+
+/// The primary routes for `path` under `structure` with default bases.
+priv fn primary_of(path: str, structure: str) -> Vec<Route> fails { BadRequest } {
+    plan_of(path, scheme_for(structure))?.primary
+}
+
+priv fn status_of(path: str) -> u16 {
+    try {
+        let _ = parse_target(path)?
+        200
+    } catch {
+        BadRequest { status } => status,
+    }
+}
+
+priv fn post_route_of(move found: PermalinkMatch) -> Route {
+    .Post { found, previous: false }
+}
+
+test "parse_target splits and decodes segments and remembers the trailing slash" {
+    let t = parse_target("/category/a%20b/x/")?
+    assert t.segments == ["category", "a b", "x"]
+    assert t.trailing_slash
+    let bare = parse_target("/robots.txt")?
+    assert bare.segments == ["robots.txt"]
+    assert !bare.trailing_slash
+    let root = parse_target("/")?
+    assert root.segments.is_empty()
+    assert root.normalized() == "/"
+}
+
+test "parse_target drops empty segments so doubled slashes normalize away" {
+    let t = parse_target("//category///news//")?
+    assert t.segments == ["category", "news"]
+    assert t.collapsed
+    assert t.normalized() == "/category/news/"
+}
+
+test "parse_target refuses traversal, separators and control bytes with 400" {
+    assert status_of("/a/../b/") == 400
+    assert status_of("/a/%2e%2e/b/") == 400
+    assert status_of("/a/%2E%2E/b/") == 400
+    assert status_of("/a/./b/") == 400
+    assert status_of("/a/%2f/b/") == 400
+    assert status_of("/a\\b/") == 400
+    assert status_of("/a/%5c/") == 400
+    assert status_of("/a/%00/") == 400
+    assert status_of("/a/%0d%0a/") == 400
+    assert status_of("/a b/") == 400
+    assert status_of("relative/") == 400
+    assert status_of("") == 400
+}
+
+test "parse_target refuses bad percent escapes and invalid UTF-8 with 400" {
+    assert status_of("/%zz/") == 400
+    assert status_of("/%e/") == 400
+    assert status_of("/abc%/") == 400
+    assert status_of("/%ff%fe/") == 400
+    assert status_of("/%c3/") == 400
+}
+
+test "parse_target answers 414 for overlong paths and 404 for too many segments" {
+    let long: str = "/"
+    for _ in 0..(MAX_PATH_BYTES + 1) { long.push("a") }
+    assert status_of(long) == 414
+    let deep: str = ""
+    for _ in 0..(MAX_SEGMENTS + 1) { deep.push("/a") }
+    assert status_of(deep) == 404
+}
+
+test "encode_segment uses WordPress's lowercase stored form and normalize_path unifies spellings" {
+    assert bloodpress.core.encode_segment("morning-coffee_2.x~") == "morning-coffee_2.x~"
+    assert bloodpress.core.encode_segment("καφές") == "%ce%ba%ce%b1%cf%86%ce%ad%cf%82"
+    assert bloodpress.core.encode_segment("café") == "caf%c3%a9"
+    assert bloodpress.core.encode_segment("a b/c") == "a%20b%2fc"
+    assert normalize_path("/tag/CAF%C3%A9/")? == "/tag/CAF%c3%a9/"
+    assert normalize_path("/tag/café/")? == "/tag/caf%c3%a9/"
+    assert normalize_path("/tag/caf%c3%a9")? == "/tag/caf%c3%a9"
+}
+
+test "path helpers build search, pagination, split-page and feed paths" {
+    assert bloodpress.core.search_permalink("red dress") == "/search/red%20dress/"
+    assert bloodpress.core.paged_permalink("/category/news/", 1) == "/category/news/"
+    assert bloodpress.core.paged_permalink("/category/news/", 3) == "/category/news/page/3/"
+    assert bloodpress.core.paged_permalink("/", 2) == "/page/2/"
+    assert split_page_path("/news/morning-coffee/", 1) == "/news/morning-coffee/"
+    assert split_page_path("/news/morning-coffee/", 2) == "/news/morning-coffee/2/"
+    assert split_page_path("/archives/42", 3) == "/archives/42/3"
+    assert feed_path("/tag/summer/") == "/tag/summer/feed/"
+}
+
+test "url_scheme applies WordPress defaults and ignores a previous structure equal to the current one" {
+    let defaults = url_scheme(PermalinkOptions {})
+    assert defaults.post == compile_structure(DEFAULT_PERMALINK_STRUCTURE)
+    assert defaults.previous == .None
+    assert defaults.category_base == ["category"]
+    assert defaults.tag_base == ["tag"]
+    let custom = url_scheme(PermalinkOptions { permalink_structure: " /%year%/%postname%/ ", category_base: "/topics/", tag_base: "labels/hot/", previous_structure: "/%postname%/" })
+    assert custom.post == compile_structure("/%year%/%postname%/")
+    assert custom.previous == compile_structure("/%postname%/")
+    assert custom.category_base == ["topics"]
+    assert custom.tag_base == ["labels", "hot"]
+    assert url_scheme(PermalinkOptions { permalink_structure: "/%postname%/", previous_structure: "/%postname%/" }).previous == .None
+    assert url_scheme(PermalinkOptions { category_base: "%zz" }).category_base == ["category"]
+    assert url_scheme(PermalinkOptions { permalink_structure: "/%year%/" }).post == .None
+}
+
+test "the category-base structure tries posts before the category archive" {
+    let post = post_route_of(PermalinkMatch { category_path: "news", postname: "morning-coffee", post_id: 101, end: 4 })
+    assert primary_of("/category/news/morning-coffee/101/", LEGACY_STRUCTURE)? == [
+        post,
+        .Category { path: "news/morning-coffee/101", page: 1 },
+        .Page { path: "category/news/morning-coffee/101", page: 1 },
+    ]
+    let nested = primary_of("/category/news/world/election-night/103/", LEGACY_STRUCTURE)?
+    assert nested[0] == post_route_of(PermalinkMatch { category_path: "news/world", postname: "election-night", post_id: 103, end: 5 })
+}
+
+test "numeric or reserved segments make category archives, not posts" {
+    assert primary_of("/category/news/2024/101/", LEGACY_STRUCTURE)?[0] == Route.Category { path: "news/2024/101", page: 1 }
+    assert primary_of("/category/news/page/2/", LEGACY_STRUCTURE)?[0] == Route.Category { path: "news", page: 2 }
+    assert primary_of("/category/news/feed/", LEGACY_STRUCTURE)?[0] == Route.CategoryFeed { path: "news" }
+    assert primary_of("/category/news/world/feed/rss2/", LEGACY_STRUCTURE)?[0] == Route.CategoryFeed { path: "news/world" }
+    assert primary_of("/category/news/world/", LEGACY_STRUCTURE)?[0] == Route.Category { path: "news/world", page: 1 }
+    assert primary_of("/category/", LEGACY_STRUCTURE)? == [Route.Page { path: "category", page: 1 }]
+}
+
+test "post sub-routes carry their tail for the resolver" {
+    let extra = post_route_of(PermalinkMatch { category_path: "news", postname: "morning-coffee", post_id: 101, end: 4, tail: .Extra })
+    for path in ["/category/news/morning-coffee/101/embed/", "/category/news/morning-coffee/101/feed/atom/", "/category/news/morning-coffee/101/page/2/", "/category/news/morning-coffee/101/comment-page-3/"] {
+        assert primary_of(path, LEGACY_STRUCTURE)?[0] == extra
+    }
+    let attachment = primary_of("/category/news/morning-coffee/101/attachment/photo/", LEGACY_STRUCTURE)?
+    assert attachment[0] == post_route_of(PermalinkMatch { category_path: "news", postname: "morning-coffee", post_id: 101, end: 4, tail: .Attachment })
+}
+
+test "/%postname%/ tries pages before posts, after the archive bases" {
+    let post = post_route_of(PermalinkMatch { postname: "about", end: 1 })
+    assert primary_of("/about/", "/%postname%/")? == [Route.Page { path: "about", page: 1 }, post]
+    assert primary_of("/about/team/", "/%postname%/")? == [Route.Page { path: "about/team", page: 1 }]
+    assert primary_of("/tag/summer/", "/%postname%/")? == [Route.Tag { slug: "summer", page: 1 }, .Page { path: "tag/summer", page: 1 }]
+    assert primary_of("/2026/", "/%postname%/")? == [Route.Page { path: "2026", page: 1 }]
+}
+
+test "date and ID structures try posts first and leave other paths to pages" {
+    let dated = primary_of("/2026/03/morning-coffee/", "/%year%/%monthnum%/%postname%/")?
+    assert dated[0] == post_route_of(PermalinkMatch { postname: "morning-coffee", end: 3 })
+    assert primary_of("/about/", "/%year%/%monthnum%/%postname%/")? == [Route.Page { path: "about", page: 1 }]
+    let archived = primary_of("/archives/42", "/archives/%post_id%")?
+    assert archived == [post_route_of(PermalinkMatch { post_id: 42, end: 2 }), .Page { path: "archives/42", page: 1 }]
+}
+
+test "custom category and tag bases route archives under their own segments" {
+    let scheme = url_scheme(PermalinkOptions { category_base: "topics", tag_base: "labels/hot" })
+    assert plan_of("/topics/news/", scheme)?.primary[0] == Route.Category { path: "news", page: 1 }
+    assert plan_of("/labels/hot/summer/page/2/", scheme)?.primary[0] == Route.Tag { slug: "summer", page: 2 }
+    assert plan_of("/category/news/", scheme)?.primary == [Route.Page { path: "category/news", page: 1 }]
+}
+
+test "the previous structure and slug guesses are fallbacks only" {
+    let scheme = url_scheme(PermalinkOptions { previous_structure: "/%year%/%monthnum%/%postname%/" })
+    let plan = plan_of("/2025/12/morning-coffee/", scheme)?
+    assert plan.primary == [Route.Page { path: "2025/12/morning-coffee", page: 1 }]
+    assert plan.fallback == [
+        Route.Post { found: PermalinkMatch { postname: "morning-coffee", end: 3 }, previous: true },
+        .SlugGuess { slug: "morning-coffee" },
+    ]
+    assert plan_of("/caf%C3%A9/", scheme_for("/%postname%/"))?.fallback == [Route.SlugGuess { slug: "caf%c3%a9" }]
+}
+
+test "tag, author and search archives parse with pagination and feeds" {
+    let s = "/%postname%/"
+    assert primary_of("/tag/summer/page/4/", s)?[0] == Route.Tag { slug: "summer", page: 4 }
+    assert primary_of("/tag/summer/feed/", s)?[0] == Route.TagFeed { slug: "summer" }
+    assert primary_of("/tag/%CE%BA%CE%B1%CF%86%CE%AD%CF%82/", s)?[0] == Route.Tag { slug: "%ce%ba%ce%b1%cf%86%ce%ad%cf%82", page: 1 }
+    assert primary_of("/tag/summer/extra/", s)? == [Route.Page { path: "tag/summer/extra", page: 1 }]
+    assert primary_of("/author/alex-r/page/2/", s)?[0] == Route.Author { slug: "alex-r", page: 2 }
+    assert primary_of("/author/alex-r/feed/", s)?[0] == Route.AuthorFeed { slug: "alex-r" }
+    assert primary_of("/search/red+dress/", s)?[0] == Route.Search { query: "red dress", page: 1 }
+    assert primary_of("/search/red%20dress/page/2/", s)?[0] == Route.Search { query: "red dress", page: 2 }
+    assert primary_of("/search/", s)? == [Route.Page { path: "search", page: 1 }, post_route_of(PermalinkMatch { postname: "search", end: 1 })]
+}
+
+test "root routes: home pages, feeds, robots.txt and page paths" {
+    let s = LEGACY_STRUCTURE
+    assert primary_of("/", s)? == [Route.Home { page: 1 }]
+    assert primary_of("/page/3/", s)? == [Route.Home { page: 3 }]
+    assert primary_of("/page/0/", s)? == [Route.Home { page: 0 }]
+    assert primary_of("/page/1000000000000/", s)? == [Route.Home { page: 0 }]
+    assert primary_of("/page/abc/", s)? == [Route.Home { page: 0 }]
+    assert primary_of("/feed/", s)? == [Route.SiteFeed]
+    assert primary_of("/feed/rss2/", s)? == [Route.SiteFeed]
+    assert primary_of("/robots.txt", s)? == [Route.Robots]
+    assert primary_of("/robots.txt/", s)? == [Route.NotFound]
+    assert primary_of("/about/team/", s)? == [Route.Page { path: "about/team", page: 1 }]
+    assert primary_of("/about/page/2/", s)? == [Route.Page { path: "about", page: 2 }]
+}
+
+test "page and id parsers stay in range on hostile numbers" {
+    assert parse_page("1") == 1
+    assert parse_page("100000") == MAX_PAGE
+    assert parse_page("100001") == 0
+    assert parse_page("0") == 0
+    assert parse_page("-1") == 0
+    assert parse_page("") == 0
+    assert parse_page("99999999999999999999999") == 0
+    assert parse_id("42") == .Some(42)
+    assert parse_id("0") == .None
+    assert parse_id("9223372036854775807") == .None
+    assert parse_id("999999999999999999") == .Some(999_999_999_999_999_999)
+    assert parse_id("12a") == .None
+}
+
+test "paginate bounds pages and keeps page 1 of an empty archive" {
+    let empty = paginate(0, 1, 10) ?? bloodpress.core.Paged { page: -1 }
+    assert empty.page == 1 && empty.total_pages == 1 && empty.total == 0
+    assert paginate(0, 2, 10) == .None
+    let full = paginate(21, 3, 10) ?? bloodpress.core.Paged { page: -1 }
+    assert full.total_pages == 3 && full.page == 3
+    assert paginate(21, 4, 10) == .None
+    assert paginate(21, 0, 10) == .None
+}
+
+test "split_pages counts nextpage markers" {
+    assert split_pages("one") == 1
+    assert split_pages("a<!--nextpage-->b<!--nextpage-->c") == 3
+}

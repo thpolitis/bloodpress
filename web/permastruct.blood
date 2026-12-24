@@ -1,0 +1,291 @@
+/// Compiled `permalink_structure` matching. A structure such as `/%year%/%monthnum%/%postname%/`
+/// compiles into segments once per request; matching walks a request path against them, captures
+/// the rewrite tags that identify a post and reads what follows the post (a split-page number or a
+/// sub-route WordPress registers under every post). Pure: the router does the lookups.
+namespace bloodpress.web
+
+/// The longest `permalink_structure` compiled; longer ones route no posts.
+pub const MAX_STRUCTURE_BYTES: u64 = 512
+/// The longest post ID accepted, in digits (keeps `parse_i64` far from overflow).
+priv const MAX_ID_DIGITS: u64 = 18
+
+/// A WordPress post rewrite tag.
+@derive(Copy, Eq, Show)
+pub enum RewriteTag {
+    Year
+    Monthnum
+    Day
+    Hour
+    Minute
+    Second
+    PostId
+    Postname
+    Category
+    Author
+}
+
+/// One piece of a structure segment: fixed text or a rewrite tag.
+@derive(Eq, Show)
+pub enum Token {
+    Text(str)
+    Tag(RewriteTag)
+}
+
+/// One `/`-separated segment of a compiled structure.
+@derive(Eq, Show)
+pub enum PermaSegment {
+    /// Fixed text, compared with the decoded request segment.
+    Literal(str)
+    /// The first segment that is exactly `%category%`: a category path of one or more segments.
+    CategoryPath
+    /// Text and tags inside one segment (`%postname%`, `%year%-%monthnum%`, `%post_id%.html`).
+    Pattern(Vec<Token>)
+}
+
+/// A compiled `permalink_structure`.
+@derive(Eq, Show)
+pub struct Permastruct {
+    pub segments: Vec<PermaSegment> = []
+}
+
+/// What follows the post part of a matched path.
+@derive(Copy, Eq, Show)
+pub enum PostTail {
+    /// Nothing (page 1) or `<n>/`: page `n` of a split post, `0` when malformed or above `MAX_PAGE`.
+    Page(i64)
+    /// A sub-route WordPress registers under a post (`embed/`, `trackback/`, `feed/`,
+    /// `feed/<type>/`, `page/<n>/`, `comment-page-<n>/`); it redirects to the post.
+    Extra
+    /// `attachment/<name>/`; attachment pages are not served.
+    Attachment
+}
+
+/// The rewrite tags a request path matched. Text values are in stored form (`encode_segment`);
+/// `post_id` is `0` and the text values are empty when the structure lacks the tag. Date tags are
+/// checked for shape only: the router compares the whole matched path with the post's permalink.
+@derive(Eq, Show)
+pub struct PermalinkMatch {
+    pub post_id: i64 = 0
+    pub postname: str = ""
+    pub category_path: str = ""
+    pub author: str = ""
+    /// How many request segments the structure consumed.
+    pub end: u64 = 0
+    pub tail: PostTail = .Page(1)
+}
+
+/// `structure` compiled, or `.None` when it is longer than `MAX_STRUCTURE_BYTES`, has more than
+/// `MAX_SEGMENTS` segments, or has neither `%post_id%` nor `%postname%` to find a post by. Unknown
+/// `%tags%` stay literal text, as `bloodpress.core.expand_structure` leaves them.
+pub fn compile_structure(structure: str) -> Option<Permastruct> {
+    if structure.len() > MAX_STRUCTURE_BYTES { return .None }
+    let parts = structure.split("/")
+    let segments: Vec<PermaSegment> = []
+    let identifies_post = false
+    let has_category_path = false
+    for raw in parts {
+        if raw.is_empty() { continue }
+        if segments.len() >= MAX_SEGMENTS { return .None }
+        let tokens = tokenize(raw)
+        for token in tokens {
+            if token is .Tag(.PostId) || token is .Tag(.Postname) { identifies_post = true }
+        }
+        let whole_category = tokens.len() == 1 && tokens[0] is .Tag(.Category)
+        let only_text = tokens.len() == 1 && tokens[0] is .Text(_)
+        if whole_category && !has_category_path {
+            has_category_path = true
+            segments.push(.CategoryPath)
+        } else if only_text {
+            segments.push(.Literal((try decode_segment(raw)).ok() ?? raw.clone()))
+        } else {
+            segments.push(.Pattern(tokens))
+        }
+    }
+    if !identifies_post { return .None }
+    .Some(Permastruct { segments })
+}
+
+/// Whether pages are tried before posts: the structure starts with free text (`%postname%`,
+/// `%category%`, `%author%`), so a page path could look like a post. WordPress's
+/// `use_verbose_page_rules`.
+pub fn Permastruct.pages_first(p: Permastruct) -> bool {
+    let .Some(first) = p.segments.get_view(0) else { return false }
+    match first {
+        .CategoryPath => true,
+        .Pattern(tokens) => is_free_text_tag(tokens[0]),
+        .Literal(_) => false,
+    }
+}
+
+/// The match of `p` against the start of `t`'s segments, with the rest read as a `PostTail`, or
+/// `.None`. A `%category%` path spans as few segments as it can (WordPress's lazy `(.+?)`).
+pub fn match_structure(p: Permastruct, t: Target) -> Option<PermalinkMatch> {
+    let found = PermalinkMatch {}
+    if match_from(p, 0, t, 0, mut found) { .Some(found) } else { .None }
+}
+
+/// A segment WordPress accepts as a post slug: not all digits and not a reserved sub-route name.
+pub fn is_post_slug(s: str) -> bool {
+    !s.is_empty() && !is_digits(s) && s != PAGINATION_BASE && s != FEED_BASE && s != "embed" && s != "trackback"
+}
+
+/// What follows a post at segment `from`, or `.None` when nothing WordPress registers fits.
+pub fn post_tail(t: Target, from: u64) -> Option<PostTail> {
+    let k = t.segments.len() - from
+    if k == 0 { return .Some(.Page(1)) }
+    let head: view str = t.segments[from]
+    if k == 1 {
+        if is_digits(head) { return .Some(.Page(parse_page(head))) }
+        if head == "embed" || head == "trackback" || is_feed_type(head) || is_comment_page(head) { return .Some(.Extra) }
+        return .None
+    }
+    if k == 2 {
+        let next: view str = t.segments[from + 1]
+        if (head == PAGINATION_BASE && is_digits(next)) || (head == FEED_BASE && is_feed_type(next)) { return .Some(.Extra) }
+        if head == "attachment" { return .Some(.Attachment) }
+    }
+    .None
+}
+
+priv fn rewrite_tag(name: str) -> Option<RewriteTag> {
+    if name == "year" { return .Some(.Year) }
+    if name == "monthnum" { return .Some(.Monthnum) }
+    if name == "day" { return .Some(.Day) }
+    if name == "hour" { return .Some(.Hour) }
+    if name == "minute" { return .Some(.Minute) }
+    if name == "second" { return .Some(.Second) }
+    if name == "post_id" { return .Some(.PostId) }
+    if name == "postname" { return .Some(.Postname) }
+    if name == "category" { return .Some(.Category) }
+    if name == "author" { return .Some(.Author) }
+    .None
+}
+
+/// `raw` split into text and known `%tag%` tokens.
+priv fn tokenize(raw: str) -> Vec<Token> {
+    let tokens: Vec<Token> = []
+    let n = raw.len()
+    let text_start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if raw.byte(i) == '%' {
+            let close = raw.find_from("%", i + 1) ?? n
+            if close < n {
+                if rewrite_tag(raw[i + 1..close]) is .Some(tag) {
+                    if i > text_start { tokens.push(.Text(raw[text_start..i].clone())) }
+                    tokens.push(.Tag(tag))
+                    i = close + 1
+                    text_start = i
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if n > text_start { tokens.push(.Text(raw[text_start..n].clone())) }
+    tokens
+}
+
+priv fn is_free_text_tag(token: Token) -> bool {
+    token is .Tag(.Postname) || token is .Tag(.Category) || token is .Tag(.Author)
+}
+
+priv fn match_from(p: Permastruct, at: u64, t: Target, from: u64, mut found: PermalinkMatch) -> bool {
+    if at == p.segments.len() {
+        let .Some(tail) = post_tail(t, from) else { return false }
+        found.end = from
+        found.tail = tail
+        return true
+    }
+    let n = t.segments.len()
+    if from >= n { return false }
+    match p.segments[at] {
+        .Literal(text) => t.segments[from] == text && match_from(p, at + 1, t, from + 1, mut found),
+        .CategoryPath => {
+            for end in (from + 1)..(n + 1) {
+                if match_from(p, at + 1, t, end, mut found) {
+                    found.category_path = t.joined(from, end)
+                    return true
+                }
+            }
+            false
+        },
+        .Pattern(tokens) => match_tokens(tokens, 0, t.segments[from], 0, mut found) && match_from(p, at + 1, t, from + 1, mut found),
+    }
+}
+
+/// Whether `tokens[at..]` match `segment[pos..]` exactly. A tag tries its longest capture first
+/// and backs off, so `%postname%.html` matches `a.html.html` with `a.html` as the slug.
+priv fn match_tokens(tokens: Vec<Token>, at: u64, segment: str, pos: u64, mut found: PermalinkMatch) -> bool {
+    if at == tokens.len() { return pos == segment.len() }
+    match tokens[at] {
+        .Text(text) => has_text_at(segment, pos, text) && match_tokens(tokens, at + 1, segment, pos + text.len(), mut found),
+        .Tag(tag) => {
+            let end = tag_max_end(tag, segment, pos)
+            while end > pos {
+                if segment.is_char_boundary(end) {
+                    let piece: view str = segment[pos..end]
+                    if is_valid_capture(tag, piece) && match_tokens(tokens, at + 1, segment, end, mut found) {
+                        store_capture(tag, piece, mut found)
+                        return true
+                    }
+                }
+                end -= 1
+            }
+            false
+        },
+    }
+}
+
+/// The furthest byte a capture of `tag` starting at `pos` can reach: a digit run capped at the
+/// tag's width for numeric tags, the end of the segment for text tags.
+priv fn tag_max_end(tag: RewriteTag, segment: str, pos: u64) -> u64 {
+    let width: u64 = match tag {
+        .Year => 4,
+        .Monthnum | .Day | .Hour | .Minute | .Second => 2,
+        .PostId => MAX_ID_DIGITS,
+        .Postname | .Category | .Author => return segment.len(),
+    }
+    let end = pos
+    while end < segment.len() && end - pos < width && is_digit(segment.byte(end)) { end += 1 }
+    end
+}
+
+priv fn is_valid_capture(tag: RewriteTag, piece: str) -> bool {
+    match tag {
+        .Year => piece.len() == 4,
+        .PostId => parse_id(piece) is .Some(_),
+        .Postname => is_post_slug(piece),
+        _ => !piece.is_empty(),
+    }
+}
+
+priv fn store_capture(tag: RewriteTag, piece: str, mut found: PermalinkMatch) {
+    match tag {
+        .PostId => found.post_id = parse_id(piece) ?? 0,
+        .Postname => found.postname = bloodpress.core.encode_segment(piece),
+        .Category => found.category_path = bloodpress.core.encode_segment(piece),
+        .Author => found.author = bloodpress.core.encode_segment(piece),
+        _ => {},
+    }
+}
+
+priv fn has_text_at(segment: str, pos: u64, text: str) -> bool {
+    if segment.len() - pos < text.len() { return false }
+    for i in 0..text.len() {
+        if segment.byte(pos + i) != text.byte(i) { return false }
+    }
+    true
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_feed_type(s: str) -> bool {
+    s == "feed" || s == "rss" || s == "rss2" || s == "rdf" || s == "atom"
+}
+
+priv fn is_comment_page(s: str) -> bool {
+    s.starts_with(COMMENTS_PAGINATION_PREFIX) && is_digits(s[COMMENTS_PAGINATION_PREFIX.len()..])
+}

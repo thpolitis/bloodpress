@@ -1,0 +1,40 @@
+/// URL bases and the paths `bloodpress.core` does not build. Post, page, term and author links
+/// always come from `bloodpress.core.post_permalink`, `term_permalink` and `author_permalink`, so
+/// generated links and the router agree. Builders return site-relative paths; slugs are expected
+/// in WordPress's stored form (lowercase `%xx` for non-ASCII bytes).
+namespace bloodpress.web
+
+/// The category archive base when the `category_base` option is empty (WordPress's default).
+pub const DEFAULT_CATEGORY_BASE: str = "category"
+/// The tag archive base when the `tag_base` option is empty (WordPress's default).
+pub const DEFAULT_TAG_BASE: str = "tag"
+/// WordPress's fixed author base, the one `bloodpress.core.author_permalink` uses.
+pub const AUTHOR_BASE: str = "author"
+pub const SEARCH_BASE: str = "search"
+pub const PAGINATION_BASE: str = "page"
+pub const FEED_BASE: str = "feed"
+pub const COMMENTS_PAGINATION_PREFIX: str = "comment-page-"
+
+/// The highest archive page number the site answers; larger numbers are 404s.
+pub const MAX_PAGE: i64 = 100_000
+
+/// Page `page` of a split post whose permalink is `base`: `base` for page 1, otherwise `<n>/`
+/// appended, without a trailing `/` when the permalink has none (`/archives/42/2`), as
+/// WordPress's `_wp_link_page` does.
+pub fn split_page_path(base: str, page: i64) -> str {
+    if page <= 1 { return base.clone() }
+    if base.ends_with("/") { return "$base$page/" }
+    "$base/$page"
+}
+
+/// The RSS feed of the archive at `base` (ending in `/`).
+pub fn feed_path(base: str) -> str {
+    "$base$FEED_BASE/"
+}
+
+/// `path` with every segment decoded and re-encoded by `encode_segment`, so two spellings of the
+/// same URL (`%CE%B1`, `%ce%b1`, raw UTF-8) compare equal. Keeps a trailing `/`; drops empty
+/// segments. Fails `BadRequest` on undecodable input.
+pub fn normalize_path(path: str) -> str fails { BadRequest } {
+    parse_target(path)?.normalized()
+}

@@ -1,0 +1,498 @@
+/// The public request pipeline: static mounts, plugin redirects, then routing driven by the
+/// site's permalink options into a `bloodpress.core.View` rendered by the provided `Theme`, plus
+/// feeds and robots.txt.
+namespace bloodpress.web
+
+/// The longest search query answered; longer ones get `400`.
+pub const MAX_SEARCH_BYTES: u64 = 256
+
+priv const HTML: str = "text/html; charset=utf-8"
+priv const RSS: str = "application/rss+xml; charset=UTF-8"
+priv const TEXT: str = "text/plain; charset=utf-8"
+
+/// What a resolved request answers with.
+priv enum Answer {
+    Render { view: bloodpress.core.View, ctx: bloodpress.core.PageContext, status: u16 }
+    Redirect { to: str, status: u16 }
+    Document { status: u16, content_type: str, body: str }
+}
+
+/// Answers a public-site request. Never traps on request data: malformed paths and queries get
+/// `400`, overlong ones `414`, unknown content `404` rendered by the theme, store failures `500`.
+pub fn handle(req: http.Request) -> http.Response needs { sql.Db, bloodpress.core.Theme, bloodpress.core.Redirects, Settings, std.sys.Fs, std.Log } {
+    let .Some(raw_path) = (try std.text.from_utf8_slice(req.path())).ok() else { return http.Response.status(400) }
+    if raw_path.len() > MAX_PATH_BYTES { return http.Response.status(414) }
+    let cfg = Settings.config()
+    if match_mount(raw_path, cfg) is .Some((mount, rest)) { return serve_static(mount, rest, req, cfg) }
+    let method = req.method()
+    if !(method is .Get || method is .Head) { return http.Response.wrong_method("GET, HEAD") }
+    let .Some(raw_query) = (try std.text.from_utf8_slice(req.query())).ok() else { return http.Response.status(400) }
+    if raw_query.len() > MAX_QUERY_BYTES { return http.Response.status(414) }
+    try {
+        let target = parse_target(raw_path)?
+        let answer = resolve(raw_path, raw_query, target, cfg)?
+        respond(move answer)?
+    } catch {
+        BadRequest { status } => http.Response.status(status),
+        err => {
+            std.Log.error("bloodpress.web: ${std.text.show(err)} while answering $raw_path")
+            http.Response.status(500)
+        },
+    }
+}
+
+/// The public site as an `http.App`: no router table, every request goes to `handle`.
+pub layer Site: http.App needs { sql.Db, bloodpress.core.Theme, bloodpress.core.Redirects, Settings, std.sys.Fs, std.Log } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let _ = b.len()
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        bloodpress.web.handle(req)
+    }
+}
+
+priv fn respond(move answer: Answer) -> http.Response needs { bloodpress.core.Theme } fails { sql.Error } {
+    match move answer {
+        .Render { view, ctx, status } => {
+            let html = bloodpress.core.Theme.render(view, ctx)?
+            http.Response.text(status, move html).with_content_type(HTML)
+        },
+        .Redirect { to, status } => http.Response.status(status).with_header("Location", to),
+        .Document { status, content_type, body } => http.Response.text(status, move body).with_content_type(content_type),
+    }
+}
+
+priv fn resolve(raw_path: str, raw_query: str, target: Target, cfg: Config) -> Answer needs { sql.Db, bloodpress.core.Redirects } fails { sql.Error, BadRequest } {
+    if bloodpress.core.Redirects.lookup(raw_path)? is .Some(r) {
+        if is_header_safe(r.to) && !r.to.is_empty() { return .Redirect { to: r.to.clone(), status: redirect_status(r.status) } }
+    }
+    let requested = target.normalized()
+    if target.collapsed { return moved_keeping(requested, raw_query) }
+    if target.segments.is_empty() && !raw_query.is_empty() {
+        if query_redirect(raw_query)? is .Some(answer) { return answer }
+    }
+    let plan = plan_routes(target, load_scheme()?)
+    if !raw_query.is_empty() && plan.primary.get_view(0) is .Some(.Home { page }) {
+        if query_value(raw_query, "s")? is .Some(q) { return search(q, page, requested, "", false)? }
+    }
+    let ask = Ask { target: target.clone(), requested, raw_query: raw_query.clone() }
+    let guess: Option<str> = .None
+    for route in plan.primary {
+        match move try_route(route, ask, cfg)? {
+            .Found(answer) => return answer,
+            .Guess(to) => {
+                if guess is .None { guess = .Some(to) }
+            },
+            .Miss => {},
+        }
+    }
+    if guess is .Some(to) { return moved(to) }
+    for route in plan.fallback {
+        match move try_route(route, ask, cfg)? {
+            .Found(answer) => return answer,
+            .Guess(to) => return moved(to),
+            .Miss => {},
+        }
+    }
+    not_found(ask.requested)
+}
+
+/// The parts of a request every route needs.
+priv struct Ask {
+    priv target: Target
+    /// The normalized request path.
+    priv requested: str
+    priv raw_query: str
+}
+
+/// What trying one route found.
+priv enum Resolution {
+    /// The answer for the request.
+    Found(Answer)
+    /// A post the path names only loosely (wrong category or date): redirect there unless a
+    /// later primary route exists.
+    Guess(str)
+    /// The route names nothing; try the next one.
+    Miss
+}
+
+priv fn try_route(route: Route, ask: Ask, cfg: Config) -> Resolution needs { sql.Db } fails { sql.Error, BadRequest } {
+    match route {
+        .Home { page } => .Found(home(page, ask.requested, ask.raw_query)?),
+        .Post { found, previous } => post_route(found, previous, ask)?,
+        .Category { path, page } => category(path, page, ask.requested, ask.raw_query)?,
+        .Tag { slug, page } => tag(slug, page, ask.requested, ask.raw_query)?,
+        .Author { slug, page } => author(slug, page, ask.requested, ask.raw_query)?,
+        .Search { query, page } => .Found(search(query, page, ask.requested, ask.raw_query, true)?),
+        .Page { path, page } => page_route(path, page, ask.requested, ask.raw_query)?,
+        .SiteFeed => .Found(site_feed(ask.requested, cfg)?),
+        .CategoryFeed { path } => category_feed(path, ask.requested, cfg)?,
+        .TagFeed { slug } => tag_feed(slug, ask.requested, cfg)?,
+        .AuthorFeed { slug } => author_feed(slug, ask.requested, cfg)?,
+        .Robots => .Found(robots(cfg)?),
+        .SlugGuess { slug } => slug_guess(slug, ask.requested)?,
+        .NotFound => .Found(not_found(ask.requested)),
+    }
+}
+
+/// `?p=`, `?page_id=`, `?cat=` and `?author=` on `/` redirect to the pretty URL.
+priv fn query_redirect(raw_query: str) -> Option<Answer> needs { sql.Db } fails { sql.Error, BadRequest } {
+    for key in ["p", "page_id"] {
+        if query_value(raw_query, key)? is .Some(raw) {
+            let .Some(id) = parse_id(raw) else { return .Some(not_found("/")) }
+            let .Some(p) = public_post(id)? else { return .Some(not_found("/")) }
+            return .Some(moved(bloodpress.core.post_permalink(p)?))
+        }
+    }
+    if query_value(raw_query, "cat")? is .Some(raw) {
+        if parse_id(raw) is .Some(id) {
+            if bloodpress.core.term(id)? is .Some(t) {
+                if t.taxonomy == "category" { return .Some(moved(bloodpress.core.term_permalink(t)?)) }
+            }
+        }
+        return .Some(not_found("/"))
+    }
+    if query_value(raw_query, "author")? is .Some(raw) {
+        if parse_id(raw) is .Some(id) {
+            if bloodpress.core.user(id)? is .Some(u) { return .Some(moved(bloodpress.core.author_permalink(u))) }
+        }
+        return .Some(not_found("/"))
+    }
+    .None
+}
+
+priv fn home(page: i64, requested: str, raw_query: str) -> Answer needs { sql.Db } fails { sql.Error } {
+    if page == 0 { return not_found(requested) }
+    let canonical = bloodpress.core.paged_permalink("/", page)
+    if !same_path(requested, canonical) { return moved_keeping(canonical, raw_query) }
+    let title = bloodpress.core.option_or("blogname", "")?
+    if bloodpress.core.option_or("show_on_front", "posts")? == "page" {
+        let front_id = int_option("page_on_front", 0)?
+        if public_post(front_id)? is .Some(front) {
+            let ctx = context(.Front, requested, title, page)
+            return .Render { view: .Front { page: front }, ctx: bloodpress.core.PageContext { post_id: front_id, ..ctx }, status: 200 }
+        }
+    }
+    let .Some(paged) = paged_query(bloodpress.core.PostQuery {}, page)? else { return not_found(requested) }
+    .Render { view: .Home { paged }, ctx: context(.Home, requested, title, page), status: 200 }
+}
+
+/// A post matched by a permalink structure. With `%post_id%` the ID decides and any other
+/// difference (slug, category, date) redirects to the canonical permalink. With `%postname%`
+/// alone, the same-slug post whose permalink is the matched path renders; otherwise the newest
+/// same-slug post is a guess. A previous-structure match only ever redirects, and needs the slug
+/// to agree with the ID when it has both.
+priv fn post_route(found: PermalinkMatch, previous: bool, ask: Ask) -> Resolution needs { sql.Db } fails { sql.Error } {
+    if found.tail is .Attachment { return .Found(not_found(ask.requested)) }
+    if found.post_id > 0 {
+        if public_post(found.post_id)? is .Some(p) {
+            if previous && !found.postname.is_empty() && !same_segment(p.slug, found.postname) { return .Miss }
+            return .Found(show_post(p, found.tail, ask)?)
+        }
+    } else if !found.postname.is_empty() {
+        let same_slug = posts_with_slug(found.postname)?
+        let matched = "/${ask.target.joined(0, found.end)}/"
+        for p in same_slug {
+            if same_route_path(bloodpress.core.post_permalink(p)?, matched) { return .Found(show_post(p, found.tail, ask)?) }
+        }
+        if same_slug.get_view(0) is .Some(newest) {
+            if previous { return .Found(show_post(newest, found.tail, ask)?) }
+            return .Guess(post_canonical(newest, found.tail)?)
+        }
+    }
+    if previous { return .Miss }
+    if guess_by_slug(found.postname)? is .Some(to) { return .Guess(to) }
+    .Miss
+}
+
+/// The canonical URL of post `p` for `tail`: page `n` of a split post when `tail` asks for one in
+/// range, otherwise the permalink.
+priv fn post_canonical(p: bloodpress.core.Post, tail: PostTail) -> str needs { sql.Db } fails { sql.Error } {
+    let base = bloodpress.core.post_permalink(p)?
+    let page = if tail is .Page(n) { n } else { 1 }
+    if p.kind == "post" && page >= 2 && page <= split_pages(p.content) { split_page_path(base, page) } else { base }
+}
+
+/// Renders post `p` at its canonical URL, redirecting every other spelling and every post
+/// sub-route there. Pages reached by ID redirect to their own permalink.
+priv fn show_post(p: bloodpress.core.Post, tail: PostTail, ask: Ask) -> Answer needs { sql.Db } fails { sql.Error } {
+    let canonical = post_canonical(p, tail)?
+    if p.kind != "post" { return moved(canonical) }
+    if tail is .Extra || !same_path(ask.requested, canonical) { return moved_keeping(canonical, ask.raw_query) }
+    let shown = if tail is .Page(n) && n >= 2 { n } else { 1 }
+    let ctx = context(.Single, ask.requested, p.title, shown)
+    .Render { view: .Single { post: p.clone() }, ctx: bloodpress.core.PageContext { post_id: p.id, author_id: p.author_id, ..ctx }, status: 200 }
+}
+
+/// The permalink of the post that used to have `slug` (`_wp_old_slug`) or has it now.
+priv fn guess_by_slug(slug: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if slug.is_empty() { return .None }
+    if post_by_old_slug(slug)? is .Some(p) { return .Some(bloodpress.core.post_permalink(p)?) }
+    if bloodpress.core.post_by_slug("post", slug)? is .Some(p) { return .Some(bloodpress.core.post_permalink(p)?) }
+    .None
+}
+
+/// The last resort for an unmatched path, in WordPress's order: a `_wp_old_slug` rename, then
+/// the only page with `slug`, then the newest post with it. Never redirects to `requested` itself.
+priv fn slug_guess(slug: str, requested: str) -> Resolution needs { sql.Db } fails { sql.Error } {
+    if slug.is_empty() { return .Miss }
+    let to: Option<str> = if post_by_old_slug(slug)? is .Some(p) {
+        .Some(bloodpress.core.post_permalink(p)?)
+    } else {
+        let pages = pages_with_slug(slug)?
+        if pages.len() == 1 { .Some(bloodpress.core.post_permalink(pages[0])?) } else { guess_by_slug(slug)? }
+    }
+    let .Some(link) = to else { return .Miss }
+    if same_path(link, requested) { return .Miss }
+    .Found(moved(link))
+}
+
+priv fn category(path: str, page: i64, requested: str, raw_query: str) -> Resolution needs { sql.Db } fails { sql.Error } {
+    let .Some(t) = bloodpress.core.term_by_slug("category", last_segment(path))? else { return .Miss }
+    if page == 0 { return .Found(not_found(requested)) }
+    let canonical = bloodpress.core.paged_permalink(bloodpress.core.term_permalink(t)?, page)
+    if !same_path(requested, canonical) { return .Found(moved_keeping(canonical, raw_query)) }
+    let per_page = posts_per_page()?
+    let total = count_category_posts(t.id)?
+    let .Some(paged) = paginate(total, page, per_page) else { return .Found(not_found(requested)) }
+    let posts = category_posts(t.id, per_page, (page - 1) * per_page)?
+    let ctx = context(.Category, requested, t.name, page)
+    .Found(.Render { view: .Category { term: t.clone(), paged: bloodpress.core.Paged { posts, ..paged } }, ctx: bloodpress.core.PageContext { term_id: t.id, ..ctx }, status: 200 })
+}
+
+priv fn tag(slug: str, page: i64, requested: str, raw_query: str) -> Resolution needs { sql.Db } fails { sql.Error } {
+    let .Some(t) = bloodpress.core.term_by_slug("post_tag", slug)? else { return .Miss }
+    if page == 0 { return .Found(not_found(requested)) }
+    let canonical = bloodpress.core.paged_permalink(bloodpress.core.term_permalink(t)?, page)
+    if !same_path(requested, canonical) { return .Found(moved_keeping(canonical, raw_query)) }
+    let .Some(paged) = paged_query(bloodpress.core.PostQuery { term_id: .Some(t.id) }, page)? else { return .Found(not_found(requested)) }
+    let ctx = context(.Tag, requested, t.name, page)
+    .Found(.Render { view: .Tag { term: t.clone(), paged }, ctx: bloodpress.core.PageContext { term_id: t.id, ..ctx }, status: 200 })
+}
+
+priv fn author(slug: str, page: i64, requested: str, raw_query: str) -> Resolution needs { sql.Db } fails { sql.Error } {
+    let .Some(u) = bloodpress.core.user_by_slug(slug)? else { return .Miss }
+    if page == 0 { return .Found(not_found(requested)) }
+    let canonical = bloodpress.core.paged_permalink(bloodpress.core.author_permalink(u), page)
+    if !same_path(requested, canonical) { return .Found(moved_keeping(canonical, raw_query)) }
+    let .Some(paged) = paged_query(bloodpress.core.PostQuery { author_id: .Some(u.id) }, page)? else { return .Found(not_found(requested)) }
+    let ctx = context(.Author, requested, u.display_name, page)
+    .Found(.Render { view: .Author { author: u.clone(), paged }, ctx: bloodpress.core.PageContext { author_id: u.id, ..ctx }, status: 200 })
+}
+
+/// Search results for `query`. On `/search/<query>/` (`pretty`) a non-canonical spelling
+/// redirects; `?s=` is answered where it was asked.
+priv fn search(query: str, page: i64, requested: str, raw_query: str, pretty: bool) -> Answer needs { sql.Db } fails { sql.Error, BadRequest } {
+    if query.len() > MAX_SEARCH_BYTES { fail BadRequest {} }
+    if page == 0 { return not_found(requested) }
+    let text = query.trim()
+    if pretty {
+        if text.is_empty() { return not_found(requested) }
+        let canonical = bloodpress.core.paged_permalink(bloodpress.core.search_permalink(text), page)
+        if !same_path(requested, canonical) { return moved_keeping(canonical, raw_query) }
+    }
+    let filter: Option<str> = if text.is_empty() { .None } else { .Some(text.clone()) }
+    let .Some(paged) = paged_query(bloodpress.core.PostQuery { search: filter }, page)? else { return not_found(requested) }
+    .Render { view: .Search { query: text.clone(), paged }, ctx: context(.Search, requested, text, page), status: 200 }
+}
+
+/// The page whose full parent path is `path`.
+priv fn page_route(path: str, page: i64, requested: str, raw_query: str) -> Resolution needs { sql.Db } fails { sql.Error } {
+    let candidates = pages_with_slug(last_segment(path))?
+    let found: Option<bloodpress.core.Post> = .None
+    for c in candidates {
+        if same_route_path(bloodpress.core.page_path(c)?, path) {
+            found = .Some(c.clone())
+            break
+        }
+    }
+    let .Some(p) = found else { return .Miss }
+    if page == 0 { return .Found(not_found(requested)) }
+    let link = bloodpress.core.post_permalink(p)?
+    if link == "/" { return .Found(moved("/")) }
+    let canonical = bloodpress.core.paged_permalink(link, page)
+    if !same_path(requested, canonical) { return .Found(moved_keeping(canonical, raw_query)) }
+    if int_option("page_for_posts", 0)? == p.id {
+        let .Some(paged) = paged_query(bloodpress.core.PostQuery {}, page)? else { return .Found(not_found(requested)) }
+        return .Found(.Render { view: .Home { paged }, ctx: context(.Home, requested, p.title, page), status: 200 })
+    }
+    let ctx = context(.Page, requested, p.title, page)
+    .Found(.Render { view: .Page { page: p.clone() }, ctx: bloodpress.core.PageContext { post_id: p.id, author_id: p.author_id, ..ctx }, status: 200 })
+}
+
+priv fn site_feed(requested: str, cfg: Config) -> Answer needs { sql.Db } fails { sql.Error } {
+    let canonical = feed_path("/")
+    if !same_path(requested, canonical) { return moved(canonical) }
+    let blogname = bloodpress.core.option_or("blogname", "")?
+    let spec = FeedSpec { title: blogname, archive_path: "/", feed_path: canonical, description: bloodpress.core.option_or("blogdescription", "")? }
+    feed(spec, bloodpress.core.PostQuery {}, cfg)?
+}
+
+priv fn category_feed(path: str, requested: str, cfg: Config) -> Resolution needs { sql.Db } fails { sql.Error } {
+    let .Some(t) = bloodpress.core.term_by_slug("category", last_segment(path))? else { return .Miss }
+    let archive = bloodpress.core.term_permalink(t)?
+    let canonical = feed_path(archive)
+    if !same_path(requested, canonical) { return .Found(moved(canonical)) }
+    let count = feed_size()?
+    let posts = category_posts(t.id, count, 0)?
+    let spec = FeedSpec { title: archive_feed_title(t.name)?, archive_path: archive, feed_path: canonical, description: t.description.clone() }
+    .Found(document_feed(spec, posts, cfg)?)
+}
+
+priv fn tag_feed(slug: str, requested: str, cfg: Config) -> Resolution needs { sql.Db } fails { sql.Error } {
+    let .Some(t) = bloodpress.core.term_by_slug("post_tag", slug)? else { return .Miss }
+    let archive = bloodpress.core.term_permalink(t)?
+    let canonical = feed_path(archive)
+    if !same_path(requested, canonical) { return .Found(moved(canonical)) }
+    let spec = FeedSpec { title: archive_feed_title(t.name)?, archive_path: archive, feed_path: canonical, description: t.description.clone() }
+    .Found(feed(spec, bloodpress.core.PostQuery { term_id: .Some(t.id) }, cfg)?)
+}
+
+priv fn author_feed(slug: str, requested: str, cfg: Config) -> Resolution needs { sql.Db } fails { sql.Error } {
+    let .Some(u) = bloodpress.core.user_by_slug(slug)? else { return .Miss }
+    let archive = bloodpress.core.author_permalink(u)
+    let canonical = feed_path(archive)
+    if !same_path(requested, canonical) { return .Found(moved(canonical)) }
+    let spec = FeedSpec { title: archive_feed_title(u.display_name)?, archive_path: archive, feed_path: canonical }
+    .Found(feed(spec, bloodpress.core.PostQuery { author_id: .Some(u.id) }, cfg)?)
+}
+
+priv fn feed(spec: FeedSpec, move q: bloodpress.core.PostQuery, cfg: Config) -> Answer needs { sql.Db } fails { sql.Error } {
+    let posts = bloodpress.core.posts(bloodpress.core.PostQuery { limit: feed_size()?, offset: 0, ..q })?
+    document_feed(spec, posts, cfg)?
+}
+
+priv fn document_feed(spec: FeedSpec, posts: Vec<bloodpress.core.Post>, cfg: Config) -> Answer needs { sql.Db } fails { sql.Error } {
+    let xml = render_feed(spec, posts, site_url(cfg)?, cfg.language)?
+    .Document { status: 200, content_type: RSS, body: xml }
+}
+
+/// `<blogname> » <name>`, WordPress's archive feed title.
+priv fn archive_feed_title(name: str) -> str needs { sql.Db } fails { sql.Error } {
+    "${bloodpress.core.option_or("blogname", "")?} » $name"
+}
+
+/// `posts_per_rss`, clamped to `1..=50`.
+priv fn feed_size() -> i64 needs { sql.Db } fails { sql.Error } {
+    std.num.clamp(int_option("posts_per_rss", 10)?, 1, 50)
+}
+
+priv fn robots(cfg: Config) -> Answer needs { sql.Db } fails { sql.Error } {
+    let body = "User-agent: *\n"
+    if bloodpress.core.option_or("blog_public", "1")? == "0" {
+        body.push("Disallow: /\n")
+    } else if cfg.admin_prefix.is_empty() {
+        body.push("Disallow:\n")
+    } else {
+        body.push("Disallow: ${cfg.admin_prefix}/\n")
+    }
+    .Document { status: 200, content_type: TEXT, body }
+}
+
+priv fn not_found(requested: str) -> Answer {
+    .Render { view: .NotFound, ctx: context(.NotFound, requested, "Page not found", 1), status: 404 }
+}
+
+/// One page of `q`'s posts, or `.None` when `page` is past the last page.
+priv fn paged_query(move q: bloodpress.core.PostQuery, page: i64) -> Option<bloodpress.core.Paged> needs { sql.Db } fails { sql.Error } {
+    let per_page = posts_per_page()?
+    let total = bloodpress.core.count_posts(q)?
+    let .Some(paged) = paginate(total, page, per_page) else { return .None }
+    let posts = bloodpress.core.posts(bloodpress.core.PostQuery { limit: per_page, offset: (page - 1) * per_page, ..q })?
+    .Some(bloodpress.core.Paged { posts, ..paged })
+}
+
+/// Page numbers for `total` items at `per_page` a page (no posts yet), or `.None` when `page` is
+/// past the last page. Page 1 of an empty archive exists.
+pub fn paginate(total: i64, page: i64, per_page: i64) -> Option<bloodpress.core.Paged> {
+    if page < 1 || per_page < 1 { return .None }
+    let count = std.num.max(total, 0)
+    let total_pages = std.num.max((count + per_page - 1) / per_page, 1)
+    if page > total_pages { return .None }
+    .Some(bloodpress.core.Paged { posts: [], page, total_pages, total: count })
+}
+
+/// How many `<!--nextpage-->` pages `content` has.
+pub fn split_pages(content: str) -> i64 {
+    let n: i64 = 1
+    let at: u64 = 0
+    loop {
+        let found = content.find_from("<!--nextpage-->", at) ?? content.len()
+        if found >= content.len() { break }
+        n += 1
+        at = found + 1
+    }
+    n
+}
+
+priv fn context(kind: bloodpress.core.PageKind, path: str, title: str, page: i64) -> bloodpress.core.PageContext {
+    bloodpress.core.PageContext { kind, path: path.clone(), title: title.clone(), page }
+}
+
+priv fn moved(to: str) -> Answer {
+    .Redirect { to: to.clone(), status: 301 }
+}
+
+/// A 301 to `to` carrying the request's query string.
+priv fn moved_keeping(to: str, raw_query: str) -> Answer {
+    if raw_query.is_empty() || !is_header_safe(raw_query) { return moved(to) }
+    .Redirect { to: "$to?$raw_query", status: 301 }
+}
+
+priv fn redirect_status(status: u16) -> u16 {
+    if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 { status } else { 301 }
+}
+
+/// Whether `s` can go into a header value as is.
+priv fn is_header_safe(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < ' ' || c == 0x7F { return false }
+    }
+    true
+}
+
+/// Whether two site-relative paths name the same URL once each is normalized.
+priv fn same_path(a: str, b: str) -> bool {
+    let na = (try normalize_path(a)).ok() ?? a.clone()
+    let nb = (try normalize_path(b)).ok() ?? b.clone()
+    na == nb
+}
+
+priv fn same_segment(a: str, b: str) -> bool {
+    same_path("/$a", "/$b")
+}
+
+/// Whether two paths name the same segments, ignoring leading and trailing `/`.
+priv fn same_route_path(a: str, b: str) -> bool {
+    same_path("/${bloodpress.core.trim_slashes(a)}/", "/${bloodpress.core.trim_slashes(b)}/")
+}
+
+/// The last `/`-separated segment of `path`.
+priv fn last_segment(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        if path.byte(i - 1) == '/' { return path[i..].clone() }
+        i -= 1
+    }
+    path.clone()
+}
+
+/// The decoded value of `key` in `raw_query`, failing `400` on a bad escape.
+priv fn query_value(raw_query: str, key: str) -> Option<str> fails { BadRequest } {
+    try {
+        .Some(std.url.query_param(raw_query, key)?)
+    } catch {
+        NotFound { .. } => .None,
+        std.Malformed { .. } => fail BadRequest {},
+    }
+}
+
+/// `Config.site_url`, or the `home` option, without a trailing `/`.
+priv fn site_url(cfg: Config) -> str needs { sql.Db } fails { sql.Error } {
+    let base = if cfg.site_url.is_empty() { bloodpress.core.option_or("home", "")? } else { cfg.site_url.clone() }
+    let end = base.len()
+    while end > 0 && base.byte(end - 1) == '/' { end -= 1 }
+    base[0..end].clone()
+}

@@ -1,0 +1,108 @@
+/// Reads the router needs that `bloodpress.core` does not offer yet: the URL scheme options,
+/// category archives that include child categories, every entry sharing a slug, and
+/// `_wp_old_slug` lookups.
+namespace bloodpress.web
+
+priv const POST_COLUMNS: str = "id, kind, status, slug, title, content, excerpt, author_id, parent_id, menu_order, mime_type, guid, published_at, published_local, modified_at"
+
+/// How deep a category tree is followed, matching `bloodpress.core.term_path`'s guard.
+priv const MAX_TERM_DEPTH: i64 = 32
+/// The most categories one archive gathers from its subtree.
+priv const MAX_TREE_TERMS: u64 = 1000
+/// How many same-slug entries are checked when resolving a path.
+priv const MAX_SAME_SLUG: i64 = 50
+
+/// The site's `UrlScheme` from the `permalink_structure`, `category_base`, `tag_base` and
+/// `bp_previous_permalink_structure` options.
+pub fn load_scheme() -> UrlScheme needs { sql.Db } fails { sql.Error } {
+    url_scheme(PermalinkOptions {
+        permalink_structure: bloodpress.core.option_or("permalink_structure", DEFAULT_PERMALINK_STRUCTURE)?,
+        category_base: bloodpress.core.option_or("category_base", DEFAULT_CATEGORY_BASE)?,
+        tag_base: bloodpress.core.option_or("tag_base", DEFAULT_TAG_BASE)?,
+        previous_structure: bloodpress.core.option_or("bp_previous_permalink_structure", "")?,
+    })
+}
+
+/// Published posts filed under category `term_id` or any descendant, newest first.
+pub fn category_posts(term_id: i64, limit: i64, offset: i64) -> Vec<bloodpress.core.Post> needs { sql.Db } fails { sql.Error } {
+    let filter = in_categories(category_tree(term_id)?)
+    sql"SELECT ${sql.frag(POST_COLUMNS)} FROM posts WHERE $filter ORDER BY published_at DESC, id DESC LIMIT $limit OFFSET $offset".query_as<bloodpress.core.Post>()?
+}
+
+/// How many posts `category_posts` can page through.
+pub fn count_category_posts(term_id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let filter = in_categories(category_tree(term_id)?)
+    sql"SELECT count(*) FROM posts WHERE $filter".scalar<i64>()?
+}
+
+/// `term_id` and every category below it, breadth first, at most `MAX_TERM_DEPTH` levels and
+/// `MAX_TREE_TERMS` terms so a corrupt parent cycle cannot run away.
+pub fn category_tree(term_id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<i64> = [term_id]
+    let level: Vec<i64> = [term_id]
+    let depth: i64 = 0
+    while !level.is_empty() && depth < MAX_TERM_DEPTH && ids.len() < MAX_TREE_TERMS {
+        let children = sql"SELECT id FROM terms WHERE taxonomy = 'category' AND parent_id IN ${sql.list(level)} ORDER BY id".query_as<IdRow>()?
+        level = []
+        for c in children {
+            if !ids.contains(c.id) && ids.len() < MAX_TREE_TERMS {
+                ids.push(c.id)
+                level.push(c.id)
+            }
+        }
+        depth += 1
+    }
+    ids
+}
+
+@derive(sql.Row, Copy)
+priv struct IdRow {
+    id: i64
+}
+
+priv fn in_categories(ids: Vec<i64>) -> sql.Query {
+    sql"kind = 'post' AND status = 'publish' AND id IN (SELECT post_id FROM post_terms WHERE term_id IN ${sql.list(ids)})"
+}
+
+/// Published pages with `slug` (stored form), lowest ID first.
+pub fn pages_with_slug(slug: str) -> Vec<bloodpress.core.Post> needs { sql.Db } fails { sql.Error } {
+    let cap = MAX_SAME_SLUG
+    sql"SELECT ${sql.frag(POST_COLUMNS)} FROM posts WHERE kind = 'page' AND status = 'publish' AND slug = $slug ORDER BY id LIMIT $cap".query_as<bloodpress.core.Post>()?
+}
+
+/// Published posts with `slug` (stored form), newest first.
+pub fn posts_with_slug(slug: str) -> Vec<bloodpress.core.Post> needs { sql.Db } fails { sql.Error } {
+    let cap = MAX_SAME_SLUG
+    sql"SELECT ${sql.frag(POST_COLUMNS)} FROM posts WHERE kind = 'post' AND status = 'publish' AND slug = $slug ORDER BY published_at DESC, id DESC LIMIT $cap".query_as<bloodpress.core.Post>()?
+}
+
+/// The published post or page whose `_wp_old_slug` meta is `slug`, newest rename first.
+pub fn post_by_old_slug(slug: str) -> Option<bloodpress.core.Post> needs { sql.Db } fails { sql.Error } {
+    let .Some(id) = sql"""
+        SELECT m.post_id FROM post_meta m JOIN posts p ON p.id = m.post_id
+        WHERE m.key = '_wp_old_slug' AND m.value = $slug AND p.status = 'publish' AND p.kind IN ('post', 'page')
+        ORDER BY m.id DESC LIMIT 1
+        """.scalar_opt<i64>()? else { return .None }
+    bloodpress.core.post(id)?
+}
+
+/// `post(id)` when it is published content with a public URL (a post or page).
+pub fn public_post(id: i64) -> Option<bloodpress.core.Post> needs { sql.Db } fails { sql.Error } {
+    let .Some(p) = bloodpress.core.post(id)? else { return .None }
+    if is_public(p) { .Some(p) } else { .None }
+}
+
+pub fn is_public(p: bloodpress.core.Post) -> bool {
+    p.status == "publish" && (p.kind == "post" || p.kind == "page")
+}
+
+/// An integer option, or `fallback` when unset or not a number.
+pub fn int_option(name: str, fallback: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let .Some(raw) = bloodpress.core.option(name)? else { return fallback }
+    std.num.parse_i64(raw.trim()) ?? fallback
+}
+
+/// `posts_per_page`, clamped to `1..=100` so a bad option cannot ask for unbounded pages.
+pub fn posts_per_page() -> i64 needs { sql.Db } fails { sql.Error } {
+    std.num.clamp(int_option("posts_per_page", 10)?, 1, 100)
+}

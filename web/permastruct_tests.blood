@@ -1,0 +1,168 @@
+namespace bloodpress.web
+
+priv fn structure_of(s: str) -> Permastruct {
+    compile_structure(s) ?? Permastruct {}
+}
+
+/// The match of `path` against `structure`, `.None` when either does not parse or match.
+priv fn match_of(structure: str, path: str) -> Option<PermalinkMatch> {
+    let .Some(p) = compile_structure(structure) else { return .None }
+    let .Some(t) = (try parse_target(path)).ok() else { return .None }
+    match_structure(p, t)
+}
+
+test "structures compile into literal, category-path and pattern segments" {
+    assert structure_of("/category/%category%/%postname%/%post_id%/").segments == [
+        PermaSegment.Literal("category"),
+        .CategoryPath,
+        .Pattern([.Tag(.Postname)]),
+        .Pattern([.Tag(.PostId)]),
+    ]
+    assert structure_of("/%year%-%monthnum%/%postname%.html").segments == [
+        PermaSegment.Pattern([.Tag(.Year), .Text("-"), .Tag(.Monthnum)]),
+        .Pattern([.Tag(.Postname), .Text(".html")]),
+    ]
+    assert structure_of("archives/%post_id%").segments == [PermaSegment.Literal("archives"), .Pattern([.Tag(.PostId)])]
+    assert structure_of("/%category%/%category%/%postname%/").segments == [PermaSegment.CategoryPath, .Pattern([.Tag(.Category)]), .Pattern([.Tag(.Postname)])]
+}
+
+test "unknown tags stay literal and percent-encoded literals are decoded" {
+    assert structure_of("/%unknown%/%postname%/").segments == [PermaSegment.Literal("%unknown%"), .Pattern([.Tag(.Postname)])]
+    assert structure_of("/caf%C3%A9/%postname%/").segments == [PermaSegment.Literal("café"), .Pattern([.Tag(.Postname)])]
+    assert structure_of("/100%/%postname%/").segments == [PermaSegment.Literal("100%"), .Pattern([.Tag(.Postname)])]
+}
+
+test "structures that cannot identify a post, or are oversized, do not compile" {
+    assert compile_structure("/%year%/%monthnum%/") == .None
+    assert compile_structure("/%category%/") == .None
+    assert compile_structure("") == .None
+    assert compile_structure("/static/") == .None
+    let long: str = "/%postname%/"
+    for _ in 0..MAX_STRUCTURE_BYTES { long.push("a") }
+    assert compile_structure(long) == .None
+    let deep: str = "/%postname%"
+    for _ in 0..MAX_SEGMENTS { deep.push("/x") }
+    assert compile_structure(deep) == .None
+}
+
+test "pages come first only when the structure starts with free text" {
+    assert structure_of("/%postname%/").pages_first()
+    assert structure_of("/%category%/%postname%/").pages_first()
+    assert structure_of("/%author%/%postname%/").pages_first()
+    assert !structure_of("/%year%/%monthnum%/%postname%/").pages_first()
+    assert !structure_of("/archives/%post_id%").pages_first()
+    assert !structure_of("/category/%category%/%postname%/%post_id%/").pages_first()
+    assert !structure_of("/%post_id%/%postname%/").pages_first()
+}
+
+test "/%postname%/ captures one non-numeric, non-reserved segment" {
+    assert match_of("/%postname%/", "/morning-coffee/") == .Some(PermalinkMatch { postname: "morning-coffee", end: 1 })
+    assert match_of("/%postname%/", "/morning-coffee") == .Some(PermalinkMatch { postname: "morning-coffee", end: 1 })
+    assert match_of("/%postname%/", "/2026/") == .None
+    for reserved in ["/page/", "/feed/", "/embed/", "/trackback/"] {
+        assert match_of("/%postname%/", reserved) == .None
+    }
+    assert match_of("/%postname%/", "/") == .None
+    assert match_of("/%postname%/", "/news/world/") == .None
+}
+
+test "postnames are captured in WordPress's stored form" {
+    assert match_of("/%postname%/", "/καφές/") == .Some(PermalinkMatch { postname: "%ce%ba%ce%b1%cf%86%ce%ad%cf%82", end: 1 })
+    assert match_of("/%postname%/", "/%CE%BA%CE%B1%CF%86%CE%AD%CF%82/") == .Some(PermalinkMatch { postname: "%ce%ba%ce%b1%cf%86%ce%ad%cf%82", end: 1 })
+    assert match_of("/%postname%/", "/caf%c3%a9/") == .Some(PermalinkMatch { postname: "caf%c3%a9", end: 1 })
+}
+
+test "date tags accept digits of the right width only" {
+    let s = "/%year%/%monthnum%/%day%/%postname%/"
+    assert match_of(s, "/2026/05/01/morning-coffee/") == .Some(PermalinkMatch { postname: "morning-coffee", end: 4 })
+    assert match_of(s, "/2026/5/1/morning-coffee/") == .Some(PermalinkMatch { postname: "morning-coffee", end: 4 })
+    assert match_of(s, "/26/05/01/morning-coffee/") == .None
+    assert match_of(s, "/20266/05/01/morning-coffee/") == .None
+    assert match_of(s, "/2026/ab/01/morning-coffee/") == .None
+    assert match_of(s, "/2026/123/01/morning-coffee/") == .None
+    assert match_of(s, "/2026/05/01/") == .None
+    assert match_of("/%year%/%monthnum%/%postname%/", "/2026/05/2026/") == .None
+}
+
+test "post IDs are positive digit runs of at most 18 digits" {
+    let s = "/archives/%post_id%"
+    assert match_of(s, "/archives/42") == .Some(PermalinkMatch { post_id: 42, end: 2 })
+    assert match_of(s, "/archives/42/") == .Some(PermalinkMatch { post_id: 42, end: 2 })
+    assert match_of(s, "/archives/0") == .None
+    assert match_of(s, "/archives/42a") == .None
+    assert match_of(s, "/archives/x42") == .None
+    assert match_of(s, "/archives/9999999999999999999") == .None
+    assert match_of(s, "/archive/42") == .None
+    assert match_of(s, "/archives/") == .None
+}
+
+test "%category% spans as few segments as the rest of the structure allows" {
+    let s = "/%category%/%postname%/"
+    assert match_of(s, "/news/morning-coffee/") == .Some(PermalinkMatch { category_path: "news", postname: "morning-coffee", end: 2 })
+    assert match_of(s, "/news/world/election-night/") == .Some(PermalinkMatch { category_path: "news/world", postname: "election-night", end: 3 })
+    assert match_of(s, "/news/world/election-night/2/") == .Some(PermalinkMatch { category_path: "news/world", postname: "election-night", end: 3, tail: .Page(2) })
+    assert match_of(s, "/news/") == .None
+    assert match_of("/%category%/%postname%/", "/caf%C3%A9/n%C3%A9o/") == .Some(PermalinkMatch { category_path: "caf%c3%a9", postname: "n%c3%a9o", end: 2 })
+}
+
+test "the category-base structure with a trailing ID matches nested categories" {
+    let s = "/category/%category%/%postname%/%post_id%/"
+    assert match_of(s, "/category/news/morning-coffee/101/") == .Some(PermalinkMatch { category_path: "news", postname: "morning-coffee", post_id: 101, end: 4 })
+    assert match_of(s, "/category/news/world/election-night/103/") == .Some(PermalinkMatch { category_path: "news/world", postname: "election-night", post_id: 103, end: 5 })
+    assert match_of(s, "/category/news/morning-coffee/101/2/") == .Some(PermalinkMatch { category_path: "news", postname: "morning-coffee", post_id: 101, end: 4, tail: .Page(2) })
+    assert match_of(s, "/category/news/morning-coffee/101/99999999/") == .Some(PermalinkMatch { category_path: "news", postname: "morning-coffee", post_id: 101, end: 4, tail: .Page(0) })
+    assert match_of(s, "/category/news/2024/101/") == .None
+    assert match_of(s, "/category/news/page/2/") == .None
+    assert match_of(s, "/category/news/feed/") == .None
+    assert match_of(s, "/category/news/world/") == .None
+    assert match_of(s, "/tag/news/morning-coffee/101/") == .None
+}
+
+test "post tails: sub-routes are extras, attachments are flagged, anything else does not match" {
+    let s = "/%year%/%postname%/"
+    for (path, tail) in [
+        ("/2026/morning-coffee/embed/", PostTail.Extra),
+        ("/2026/morning-coffee/trackback/", .Extra),
+        ("/2026/morning-coffee/feed/", .Extra),
+        ("/2026/morning-coffee/atom/", .Extra),
+        ("/2026/morning-coffee/feed/rss2/", .Extra),
+        ("/2026/morning-coffee/page/2/", .Extra),
+        ("/2026/morning-coffee/comment-page-3/", .Extra),
+        ("/2026/morning-coffee/attachment/photo/", .Attachment),
+        ("/2026/morning-coffee/3/", .Page(3)),
+    ] {
+        assert match_of(s, path) == .Some(PermalinkMatch { postname: "morning-coffee", end: 2, tail })
+    }
+    assert match_of(s, "/2026/morning-coffee/comment-page-x/") == .None
+    assert match_of(s, "/2026/morning-coffee/feed/xml/") == .None
+    assert match_of(s, "/2026/morning-coffee/page/two/") == .None
+    assert match_of(s, "/2026/morning-coffee/a/b/c/") == .None
+}
+
+test "patterns inside one segment back off to fit trailing text" {
+    let s = "/%postname%.html"
+    assert match_of(s, "/morning-coffee.html") == .Some(PermalinkMatch { postname: "morning-coffee", end: 1 })
+    assert match_of(s, "/a.html.html") == .Some(PermalinkMatch { postname: "a.html", end: 1 })
+    assert match_of(s, "/καφές.html") == .Some(PermalinkMatch { postname: "%ce%ba%ce%b1%cf%86%ce%ad%cf%82", end: 1 })
+    assert match_of(s, "/morning-coffee") == .None
+    assert match_of(s, "/.html") == .None
+    assert match_of(s, "/2026.html") == .None
+    assert match_of("/%year%-%monthnum%/%post_id%-%postname%/", "/2026-05/101-morning-coffee/") == .Some(PermalinkMatch { post_id: 101, postname: "morning-coffee", end: 2 })
+    assert match_of("/%year%-%monthnum%/%post_id%-%postname%/", "/2026-05/101-2/") == .None
+}
+
+test "author and in-segment category tags capture one segment" {
+    assert match_of("/%author%/%postname%/", "/alex-r/morning-coffee/") == .Some(PermalinkMatch { author: "alex-r", postname: "morning-coffee", end: 2 })
+    assert match_of("/%category%/%category%/%postname%/", "/news/world/x/") == .Some(PermalinkMatch { category_path: "news", postname: "x", end: 3 })
+}
+
+test "hostile paths never trap the matcher" {
+    let s = "/%postname%-%author%.html"
+    let long: str = "/"
+    for _ in 0..600 { long.push("é-") }
+    assert match_of(s, long) == .None
+    long.push("x.html")
+    assert match_of(s, long) != .None
+    assert match_of(s, "/a-b.html") == .Some(PermalinkMatch { postname: "a", author: "b", end: 1 })
+    assert match_of("/%category%/%postname%/%post_id%/", "/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/y/z/0/") == .None
+}
