@@ -1,0 +1,66 @@
+namespace bloodpress.server
+
+priv fn app_body(r: http.Response) -> str {
+    std.text.from_utf8_slice(r.body.as_bytes()) ?? ""
+}
+
+test "is_admin_path matches the prefix and paths below it only" {
+    assert is_admin_path("/bp-admin")
+    assert is_admin_path("/bp-admin/")
+    assert is_admin_path("/bp-admin/posts/")
+    assert !is_admin_path("/bp-adminx/")
+    assert !is_admin_path("/bp-admi")
+    assert !is_admin_path("/")
+    assert !is_admin_path("/category/bp-admin/")
+}
+
+test "parse_ipv4 reads strict dotted quads in host byte order" {
+    assert parse_ipv4("127.0.0.1") == .Some(0x7F00_0001)
+    assert parse_ipv4("0.0.0.0") == .Some(0)
+    assert parse_ipv4("255.255.255.255") == .Some(0xFFFF_FFFF)
+    assert parse_ipv4("256.0.0.1") == .None
+    assert parse_ipv4("1.2.3") == .None
+    assert parse_ipv4("1.2.3.4.5") == .None
+    assert parse_ipv4("01.2.3.4") == .None
+    assert parse_ipv4("a.b.c.d") == .None
+    assert parse_ipv4("") == .None
+    assert parse_ipv4("1..2.3") == .None
+}
+
+test "the server sends admin paths to the admin and everything else to the public site" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let _ = bloodpress.core.migrate()?
+        bloodpress.core.set_option("blogname", "Aurora")?
+        provide {
+            bloodpress.core.Theme.Plain,
+            bloodpress.core.Redirects.Base,
+            bloodpress.web.Settings.Fixed(move bloodpress.web.Config { admin_prefix: bloodpress.admin.PREFIX }),
+            std.Log.Null,
+            Server,
+        } {
+            let home = http.call(.Get, "/")
+            assert home.status == 200
+            assert app_body(home).contains("<title>Aurora</title>")
+            let sibling = http.call(.Get, "/bp-adminx/")
+            assert sibling.status == 404
+            assert app_body(sibling).contains("Page not found")
+            let admin = http.call(.Get, "${bloodpress.admin.PREFIX}/")
+            assert !app_body(admin).contains("Page not found")
+            let robots = app_body(http.call(.Get, "/robots.txt"))
+            assert robots.contains("Disallow: ${bloodpress.admin.PREFIX}/")
+        }
+    }
+}
+
+test "first_line drops the line ending" {
+    assert first_line("secret\n") == "secret"
+    assert first_line("secret\r\nnext") == "secret"
+    assert first_line("secret") == "secret"
+    assert first_line("") == ""
+    assert first_line("\n") == ""
+}
+
+test "the admin uses the site's uploads prefix" {
+    assert admin_config(bloodpress.web.Config { uploads_prefix: "/app/uploads/" }).uploads_base == "/app/uploads"
+    assert admin_config(bloodpress.web.Config {}).uploads_base == "/wp-content/uploads"
+}

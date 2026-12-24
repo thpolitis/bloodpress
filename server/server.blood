@@ -1,0 +1,346 @@
+/// The `bloodpress` command line: `serve` runs the site, `user-add` and `user-password` manage
+/// admin accounts. A program's `main` is the composition root: it calls `start`, and for `serve`
+/// opens the database, provides its theme and plugin layers, and calls `serve`:
+///
+/// ```blood
+/// match bloodpress.server.start(defaults) {
+///     .Done(code) => code,
+///     .Serve(opts) => try {
+///         provide { sql.sqlite.Open(opts.db, readers: bloodpress.server.DB_READERS) } {
+///             provide { bloodpress.core.HeadTags.Base, bloodpress.core.ContentFilter.Base, bloodpress.core.Redirects.Base, MyTheme } {
+///                 bloodpress.server.serve(defaults, opts)
+///             }
+///         }
+///     } catch { err => bloodpress.server.database_failed(defaults, opts.db, std.text.show(err)) },
+/// }
+/// ```
+namespace bloodpress.server
+
+/// Read-only WAL connections answering page queries next to the single writer.
+pub const DB_READERS: u64 = 4
+
+/// The longest password accepted on standard input.
+const MAX_PASSWORD_BYTES: u64 = 4096
+
+/// Per-program settings: names and where the theme assets and uploads live by default.
+@derive(Eq, Show)
+pub struct Defaults {
+    pub name: str = "bloodpress"
+    pub version: str = "0.1.0"
+    /// Directory of the theme's static assets; empty serves none unless `--theme-dir` is given.
+    pub theme_dir: str = ""
+    pub theme_prefix: str = bloodpress.web.DEFAULT_THEME_PREFIX
+    /// Directory of uploaded media; empty serves none unless `--uploads` is given.
+    pub uploads_dir: str = ""
+    pub uploads_prefix: str = bloodpress.web.DEFAULT_UPLOADS_PREFIX
+    /// RSS `<language>` code.
+    pub language: str = "en"
+}
+
+/// Options for `serve`.
+@derive(cli.Command, Eq, Show)
+pub struct ServeArgs {
+    @cli.Command(long: "db", value_name: "PATH", help: "bloodpress SQLite database (required)")
+    pub db: str = "",
+    @cli.Command(long: "port", help: "TCP port to listen on")
+    priv port: u16 = 8080,
+    @cli.Command(long: "host", value_name: "IPV4", help: "IPv4 address to bind (0.0.0.0 for every interface)")
+    priv host: str = "127.0.0.1",
+    @cli.Command(long: "uploads", value_name: "DIR", help: "Directory of uploaded media")
+    priv uploads: Option<str> = .None,
+    @cli.Command(long: "theme-dir", value_name: "DIR", help: "Directory of the theme's static assets")
+    priv theme_dir: Option<str> = .None,
+    @cli.Command(long: "site-url", value_name: "URL", help: "Absolute site URL used in feeds (default: http://HOST:PORT)")
+    priv site_url: Option<str> = .None,
+}
+
+/// Options for `user-add`; the password is read from standard input.
+@derive(cli.Command)
+priv struct UserAddArgs {
+    @cli.Command(long: "db", value_name: "PATH", help: "bloodpress SQLite database (required)")
+    priv db: str = "",
+    @cli.Command(long: "login", help: "Login name (required)")
+    priv login: str = "",
+    @cli.Command(long: "email", help: "Email address")
+    priv email: str = "",
+    @cli.Command(long: "role", help: "administrator, editor, author or subscriber")
+    priv role: str = "administrator",
+}
+
+/// Options for `user-password`; the new password is read from standard input.
+@derive(cli.Command)
+priv struct UserPasswordArgs {
+    @cli.Command(long: "db", value_name: "PATH", help: "bloodpress SQLite database (required)")
+    priv db: str = "",
+    @cli.Command(long: "login", help: "Login name (required)")
+    priv login: str = "",
+}
+
+@derive(cli.Command)
+priv enum Command {
+    @cli.Command(help: "Serve the site over HTTP")
+    Serve { opts: ServeArgs },
+    @cli.Command(help: "Create a user; reads the password from standard input")
+    UserAdd { opts: UserAddArgs },
+    @cli.Command(help: "Set a user's password; reads it from standard input")
+    UserPassword { opts: UserPasswordArgs },
+}
+
+/// A WordPress-compatible CMS.
+@derive(cli.Command)
+priv struct Cli {
+    priv cmd: Command,
+}
+
+/// What `start` decided: serve with these options, or exit with this status.
+@derive(Eq, Show)
+pub enum Invocation {
+    Serve(ServeArgs)
+    Done(u8)
+}
+
+/// Parses the command line. Runs `user-add` and `user-password` to completion; for `serve`,
+/// validates the options and hands them back so the caller can compose its layers.
+pub fn start(defaults: Defaults) -> Invocation needs { std.sys.Host } {
+    let args: Cli = cli.try_parse_env_as<Cli>(defaults.name, defaults.version) catch {
+        usage => return .Done(cli.report(move usage)),
+    }
+    match args.cmd {
+        .Serve { opts } => {
+            if !database_exists(defaults.name, opts.db) { return .Done(2) }
+            if parse_ipv4(opts.host) is .None {
+                std.sys.Stdio.eprintln("${defaults.name}: --host must be an IPv4 address such as 127.0.0.1, got ${opts.host}")
+                return .Done(2)
+            }
+            .Serve(opts.clone())
+        },
+        .UserAdd { opts } => .Done(user_add(defaults, opts)),
+        .UserPassword { opts } => .Done(user_password(defaults, opts)),
+    }
+}
+
+/// Reports a database that failed to open or migrate; returns the exit status.
+pub fn database_failed(defaults: Defaults, db: str, detail: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${defaults.name}: database $db: $detail")
+    1
+}
+
+/// Serves the site until SIGINT or SIGTERM with the database, theme and redirect layers the
+/// caller provides (the theme layer brings the head and content hooks it was provided with);
+/// returns the exit status.
+pub fn serve(defaults: Defaults, opts: ServeArgs) -> u8 needs {
+    std.sys.Host,
+    sql.Db,
+    bloodpress.core.Theme,
+    bloodpress.core.Redirects,
+} {
+    let name = defaults.name
+    let .Some(addr) = parse_ipv4(opts.host) else {
+        std.sys.Stdio.eprintln("$name: --host must be an IPv4 address such as 127.0.0.1, got ${opts.host}")
+        return 2
+    }
+    let cfg = bloodpress.web.Config {
+        site_url: opts.site_url.clone() ?? "http://${opts.host}:${opts.port}",
+        theme_dir: opts.theme_dir.clone() ?? defaults.theme_dir.clone(),
+        theme_prefix: defaults.theme_prefix.clone(),
+        uploads_dir: opts.uploads.clone() ?? defaults.uploads_dir.clone(),
+        uploads_prefix: defaults.uploads_prefix.clone(),
+        admin_prefix: bloodpress.admin.PREFIX,
+        language: defaults.language.clone(),
+    }
+    warn_missing_dir(name, "--theme-dir", cfg.theme_dir)
+    warn_missing_dir(name, "--uploads", cfg.uploads_dir)
+    let listen_url = "http://${opts.host}:${opts.port}"
+    let migrated = try { bloodpress.core.migrate()? } catch { err => return database_failed(defaults, opts.db, std.text.show(err)) }
+    let _ = migrated
+    provide { bloodpress.web.Settings.Fixed(move cfg), StderrLog, Server } {
+        listen(addr, opts.port, "$name: serving ${opts.db} at $listen_url (admin at $listen_url${bloodpress.admin.PREFIX}/)")
+    }
+}
+
+priv fn user_add(defaults: Defaults, opts: UserAddArgs) -> u8 needs { std.sys.Host } {
+    let name = defaults.name
+    if !database_exists(name, opts.db) { return 2 }
+    let .Some(password) = read_password(name) else { return 2 }
+    try {
+        provide { sql.sqlite.Open(opts.db, .{}) } {
+            let _ = bloodpress.core.migrate()?
+            let id = bloodpress.admin.create_user(bloodpress.admin.NewUser { login: opts.login.clone(), email: opts.email.clone(), password: password.clone(), role: opts.role.clone() })?
+            std.sys.Stdio.eprintln("$name: created user ${opts.login} (id $id)")
+            0
+        }
+    } catch {
+        bloodpress.admin.UserError { message } => {
+            std.sys.Stdio.eprintln("$name: $message")
+            1
+        },
+        err => {
+            std.sys.Stdio.eprintln("$name: database ${opts.db}: ${std.text.show(err)}")
+            1
+        },
+    }
+}
+
+priv fn user_password(defaults: Defaults, opts: UserPasswordArgs) -> u8 needs { std.sys.Host } {
+    let name = defaults.name
+    if !database_exists(name, opts.db) { return 2 }
+    let .Some(password) = read_password(name) else { return 2 }
+    try {
+        provide { sql.sqlite.Open(opts.db, .{}) } {
+            let _ = bloodpress.core.migrate()?
+            bloodpress.admin.set_password(opts.login, password)?
+            std.sys.Stdio.eprintln("$name: password updated for ${opts.login}")
+            0
+        }
+    } catch {
+        bloodpress.admin.UserError { message } => {
+            std.sys.Stdio.eprintln("$name: $message")
+            1
+        },
+        err => {
+            std.sys.Stdio.eprintln("$name: database ${opts.db}: ${std.text.show(err)}")
+            1
+        },
+    }
+}
+
+priv fn database_exists(name: str, db: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if db.is_empty() {
+        std.sys.Stdio.eprintln("$name: --db PATH is required")
+        return false
+    }
+    if !(std.sys.Fs.exists(db) ?? false) {
+        std.sys.Stdio.eprintln("$name: database $db does not exist")
+        return false
+    }
+    true
+}
+
+/// The first line of standard input without its line ending, or `None` (after a message) when
+/// it is empty, unreadable or longer than `MAX_PASSWORD_BYTES`.
+priv fn read_password(name: str) -> Option<str> needs { std.sys.Stdio } {
+    let raw: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(MAX_PASSWORD_BYTES + 1) ?? std.bytes.Bytes.new()
+    if raw.len() > MAX_PASSWORD_BYTES {
+        std.sys.Stdio.eprintln("$name: password is longer than $MAX_PASSWORD_BYTES bytes")
+        return .None
+    }
+    let text: str = raw.to_str() ?? ""
+    let line = first_line(text)
+    if line.is_empty() {
+        std.sys.Stdio.eprintln("$name: pipe the password on standard input, e.g. `printf '%s' \"$$PASS\" | $name ...`")
+        return .None
+    }
+    .Some(line)
+}
+
+/// `text` up to its first `\n`, without a trailing `\r`.
+pub fn first_line(text: str) -> str {
+    let end: u64 = text.find("\n") ?? text.len()
+    let cut = if end > 0 && text.byte(end - 1) == '\r' { end - 1 } else { end }
+    text[..cut].clone()
+}
+
+/// Serves the provided `http.App` on `addr:port` until SIGINT or SIGTERM; returns the exit status.
+priv fn listen(addr: u32, port: u16, banner: str) -> u8 needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+    try {
+        let listener = http.listen_on(addr, port)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        std.sys.Stdio.eprintln(banner)
+        http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("bloodpress: I/O error ${std.text.show(kind)} on '$path'")
+            1
+        },
+        err => {
+            std.sys.Stdio.eprintln("bloodpress: invalid routes: ${std.text.show(err)}")
+            1
+        },
+    }
+}
+
+/// Every request: admin paths go to the admin, the rest to the public site.
+pub layer Server: http.App needs {
+    sql.Db,
+    bloodpress.core.Theme,
+    bloodpress.core.Redirects,
+    bloodpress.web.Settings,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.Log,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let _ = b.len()
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if is_admin_path(req.path()) { return bloodpress.admin.handle_with(admin_config(bloodpress.web.Settings.config()), req) }
+        bloodpress.web.handle(req)
+    }
+}
+
+/// The admin settings that follow the site's: media thumbnails use the configured uploads prefix.
+pub fn admin_config(site: bloodpress.web.Config) -> bloodpress.admin.Config {
+    let prefix: str = site.uploads_prefix.clone()
+    let base: str = if prefix.ends_with("/") { prefix[..prefix.len() - 1].clone() } else { prefix }
+    bloodpress.admin.Config { uploads_base: base }
+}
+
+/// Whether `path` is `PREFIX` itself or below it (`/bp-admin`, `/bp-admin/...`), but not a
+/// sibling such as `/bp-adminx`.
+pub fn is_admin_path(path: [u8]) -> bool {
+    let prefix: [u8] = bloodpress.admin.PREFIX
+    let n = prefix.len()
+    if path.len() < n { return false }
+    for i in 0..n {
+        if path[i] != prefix[i] { return false }
+    }
+    path.len() == n || path[n] == '/'
+}
+
+/// Warnings and errors from request handling, one line each on stderr.
+pub layer StderrLog: std.Log needs { std.sys.Stdio } {
+    fn enabled(level: std.log.Level, _target: str) -> bool {
+        level.severity() >= std.log.Level.Warn.severity()
+    }
+
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        std.sys.Stdio.eprintln("${level.as_str()}: $msg")
+    }
+
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+/// A dotted-quad IPv4 address in host byte order.
+pub fn parse_ipv4(s: str) -> Option<u32> {
+    let parts = s.split(".")
+    if parts.len() != 4 { return .None }
+    let addr: u32 = 0
+    for part in parts {
+        if part.is_empty() || part.len() > 3 || (part.len() > 1 && part.byte(0) == '0') { return .None }
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if c < '0' || c > '9' { return .None }
+        }
+        let octet = std.num.parse_u64(part) ?? 256
+        if octet > 255 { return .None }
+        addr = (addr << 8) | octet.to_u32()
+    }
+    .Some(addr)
+}
+
+priv fn warn_missing_dir(name: str, flag: str, dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if dir.is_empty() || !(std.sys.Fs.exists(dir) ?? false) {
+        std.sys.Stdio.eprintln("$name: warning: $flag directory '$dir' not found; those files will answer 404")
+    }
+}

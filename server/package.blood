@@ -1,0 +1,13 @@
+/// The bloodpress server library: command line, HTTP listener and request dispatch between the
+/// public site and the admin. A program provides its theme and calls `bloodpress.server.run`.
+Package {
+    name: "bloodpress.server"
+    deps: [
+        Dep { name: "bloodpress.core", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bloodpress.web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "bloodpress.admin", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}
