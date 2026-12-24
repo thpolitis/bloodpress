@@ -1,0 +1,6 @@
+/// bloodpress: a WordPress-compatible CMS written in Blood. Private site packages live under the
+/// git-ignored `sites/` folder and join the workspace through the `sites/**` glob.
+Workspace {
+    toolchain: "0.0.22"
+    members: ["sites/**"]
+}

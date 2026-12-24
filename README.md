@@ -1,0 +1,58 @@
+# bloodpress
+
+A WordPress-compatible CMS written in [Blood](https://blood-lang.org), a pre-alpha systems language with ownership, typed effects and no garbage collector.
+
+bloodpress keeps WordPress's data model and URL semantics: import a WordPress database dump, and the site is served at the same URLs (permalink structures, category and tag bases, pagination, feeds, old-slug redirects) by a single native binary over a pure-Blood SQLite database. PHP themes and plugins become Blood packages composed at compile time.
+
+> **Status: experimental.** Blood itself is pre-alpha with no compatibility promise before 1.0, and its TLS and cryptography are unaudited. bloodpress serves plain HTTP; run it behind a reverse proxy that terminates TLS. Do not put it in front of anything that matters yet.
+
+## Features
+
+- **Importer**: reads `mysqldump`/`mariadb-dump` files (`.sql` or `.sql.gz`) and maps posts, pages, attachments, meta, categories, tags, users, options and navigation menus. PHP-serialized values become JSON; every table it does not map is copied losslessly into `legacy_<table>` for plugin ports. A 21 MB dump imports in about half a second. Malformed dumps fail with a byte offset before anything is written.
+- **Public site**: routing driven by `permalink_structure` (all WordPress rewrite tags), `category_base` and `tag_base`, with WordPress's canonical 301s (`?p=`, wrong slug or category, trailing slashes, `_wp_old_slug`, a previous permalink structure). Front page or latest posts, single posts, hierarchical pages, category, tag, author and search archives, RSS 2.0 feeds, robots.txt, static theme assets and uploads with traversal protection.
+- **Admin** at `/bp-admin`: posts, pages, categories, tags, users, settings and a media library. Argon2id passwords; imported WordPress hashes (phpass and WordPress 6.8 bcrypt) verify and are upgraded on first login. Hashed session tokens, CSRF tokens on every form, login throttling, roles (administrator, editor, author), strict security headers.
+- **Default theme**: responsive, accessible, light and dark, with a faithful `wpautop` port, Gutenberg block delimiter stripping, featured images with `srcset`, menus and pagination.
+- **Hooks**: `HeadTags`, `ContentFilter` and `Redirects` services that plugins extend with forwarding layers.
+
+## Quick start
+
+Install Blood (macOS 15+ on Apple Silicon, or Linux x86-64/arm64 with Clang 16+); see [blood-lang.org](https://blood-lang.org). Then:
+
+```sh
+git clone https://github.com/thpolitis/bloodpress && cd bloodpress
+blood test                                     # run the test suite
+blood build bloodpress.main -o bloodpress      # the server
+blood build bloodpress.importer.main -o bloodpress-import
+
+./bloodpress-import wordpress-dump.sql.gz site.sqlite
+printf '%s\n' "$ADMIN_PASSWORD" | ./bloodpress user-add --db site.sqlite --login admin --email you@example.com
+./bloodpress serve --db site.sqlite --uploads /path/to/wp-content/uploads
+```
+
+Open `http://127.0.0.1:8080/` for the site and `http://127.0.0.1:8080/bp-admin/` for the admin. `bloodpress --help` lists every option.
+
+## Layout
+
+| Dir | Package |
+|---|---|
+| `core/` | Schema, store, permalinks, escaping, the theme contract and hook services |
+| `importer/` | WordPress dump importer |
+| `web/` | Public routing, feeds, static files |
+| `admin/` | Authentication and admin screens |
+| `server/` | Command line, HTTP listener, dispatch |
+| `theme-default/` | The default theme |
+| `app/` | The `bloodpress` binary (the composition root) |
+
+[ARCHITECTURE.md](ARCHITECTURE.md) explains the request flow, how themes and plugins compose, and the data model.
+
+### Your own site
+
+Put a site's private packages (its theme port, its own `main`, its data) under `sites/<name>/`. The folder is git-ignored and picked up by the workspace glob `sites/**`, so it builds with the engine and never gets committed. A site's `main` composes the layers it needs, as in `app/main.blood`.
+
+## Not there yet
+
+Media uploads (no multipart parser in Blood's HTTP package yet), comments, multisite, full-text search (search uses `LIKE`), scheduled-post publishing, and ports of popular plugins.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

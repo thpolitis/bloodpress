@@ -1,0 +1,16 @@
+# Blood compiler stores
+.blood/
+
+# Private site packages and their data never leave this machine
+/sites/
+
+# Databases and dumps
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.importing
+*.sql
+*.sql.gz
+
+/out/
+.DS_Store
