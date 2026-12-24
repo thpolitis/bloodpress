@@ -1,0 +1,230 @@
+/// Time for the admin: UTC epoch seconds, `YYYY-MM-DD HH:MM:SS` text as the schema stores it, and
+/// site-local time for the `timezone_string` / `gmt_offset` options.
+///
+/// No tz database is read (that would need file access in every request); instead European Union
+/// zones are modelled exactly by their standard offset plus the EU daylight-saving rule (last
+/// Sunday of March to last Sunday of October, switching at 01:00 UTC), which holds for every EU
+/// zone since 1996. `UTC±H[:MM]` strings and WordPress's numeric `gmt_offset` are fixed offsets.
+/// Any other zone name falls back to `gmt_offset` and the screen says so.
+namespace bloodpress.admin
+
+priv const SECONDS_PER_DAY: i64 = 86400
+
+/// A site time zone: a standard offset east of UTC, optionally with EU daylight saving.
+@derive(Copy, Eq, Show)
+pub struct Zone {
+    pub standard_offset: i64 = 0
+    pub eu_dst: bool = false
+    /// False when the configured name was not recognised and a fallback was used.
+    pub exact: bool = true
+}
+
+/// Seconds since the Unix epoch, UTC, from `std.sys.Clock`.
+pub fn now_epoch() -> i64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { ns / 1_000_000_000 }
+}
+
+/// `epoch` as `YYYY-MM-DD HH:MM:SS`.
+pub fn format_datetime(epoch: i64) -> str {
+    let days: i64 = floor_div(epoch, SECONDS_PER_DAY)
+    let secs: i64 = epoch - days * SECONDS_PER_DAY
+    let ymd: (i64, i64, i64) = civil_from_days(days)
+    let out: str = ""
+    push_padded(mut out, ymd.0, 4)
+    out.push("-")
+    push_padded(mut out, ymd.1, 2)
+    out.push("-")
+    push_padded(mut out, ymd.2, 2)
+    out.push(" ")
+    push_padded(mut out, secs / 3600, 2)
+    out.push(":")
+    push_padded(mut out, (secs / 60) % 60, 2)
+    out.push(":")
+    push_padded(mut out, secs % 60, 2)
+    out
+}
+
+/// Epoch seconds for `YYYY-MM-DD HH:MM[:SS]` (a `T` may replace the space), or `None` when the
+/// text is malformed or names an impossible date or time.
+pub fn parse_datetime(text: str) -> Option<i64> {
+    let t: str = text.trim()
+    if t.len() != 16 && t.len() != 19 { return .None }
+    if t.byte(4) != '-' || t.byte(7) != '-' || t.byte(13) != ':' { return .None }
+    let sep: u8 = t.byte(10)
+    if sep != ' ' && sep != 'T' { return .None }
+    let .Some(year) = parse_decimal(t[0..4]) else { return .None }
+    let .Some(month) = parse_decimal(t[5..7]) else { return .None }
+    let .Some(day) = parse_decimal(t[8..10]) else { return .None }
+    let .Some(hour) = parse_decimal(t[11..13]) else { return .None }
+    let .Some(minute) = parse_decimal(t[14..16]) else { return .None }
+    let second: u64 = 0
+    if t.len() == 19 {
+        if t.byte(16) != ':' { return .None }
+        let .Some(s) = parse_decimal(t[17..19]) else { return .None }
+        second = s
+    }
+    if year < 1970 || month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59 { return .None }
+    if day < 1 || day > days_in_month(year.to_i64(), month.to_i64()) { return .None }
+    let days: i64 = days_from_civil(year.to_i64(), month.to_i64(), day.to_i64())
+    .Some(days * SECONDS_PER_DAY + (hour * 3600 + minute * 60 + second).to_i64())
+}
+
+/// `stored` (`YYYY-MM-DD HH:MM:SS`) as the `YYYY-MM-DDTHH:MM` value a `datetime-local` input wants,
+/// or `""` when it does not parse.
+pub fn datetime_input_value(stored: str) -> str {
+    if parse_datetime(stored) is .None { return "" }
+    let t: str = stored.trim()
+    let out: str = t[0..10].clone()
+    out.push("T")
+    out.push(t[11..16])
+    out
+}
+
+/// The zone the site options describe: a known `timezone_string`, else a `UTC±H[:MM]` string,
+/// else the numeric `gmt_offset` hours (`2`, `-3.5`), else UTC.
+pub fn zone_from_options(timezone_string: str, gmt_offset: str) -> Zone {
+    let name: str = timezone_string.trim()
+    if name.is_empty() || name == "UTC" {
+        return Zone { standard_offset: parse_hours_offset(gmt_offset) ?? 0 }
+    }
+    if eu_standard_offset(name) is .Some(offset) {
+        return Zone { standard_offset: offset, eu_dst: true }
+    }
+    if name.starts_with("UTC") {
+        if parse_hours_offset(name[3..]) is .Some(offset) { return Zone { standard_offset: offset } }
+    }
+    Zone { standard_offset: parse_hours_offset(gmt_offset) ?? 0, exact: false }
+}
+
+/// Seconds east of UTC in `zone` at the instant `utc`.
+pub fn zone_offset(zone: Zone, utc: i64) -> i64 {
+    if zone.eu_dst && in_eu_summer_time(utc) { zone.standard_offset + 3600 } else { zone.standard_offset }
+}
+
+/// The UTC instant for wall-clock `local` in `zone`. A time repeated when clocks go back reads as
+/// the earlier (summer) instant; a time skipped when they go forward moves an hour later.
+pub fn local_to_utc(zone: Zone, local: i64) -> i64 {
+    if zone.eu_dst {
+        let summer: i64 = local - zone.standard_offset - 3600
+        if in_eu_summer_time(summer) { return summer }
+    }
+    local - zone.standard_offset
+}
+
+/// The wall-clock time in `zone` at the instant `utc`.
+pub fn utc_to_local(zone: Zone, utc: i64) -> i64 {
+    utc + zone_offset(zone, utc)
+}
+
+/// Whether `utc` falls inside EU summer time: from 01:00 UTC on the last Sunday of March until
+/// 01:00 UTC on the last Sunday of October.
+pub fn in_eu_summer_time(utc: i64) -> bool {
+    let year: i64 = civil_from_days(floor_div(utc, SECONDS_PER_DAY)).0
+    let start: i64 = last_sunday(year, 3) * SECONDS_PER_DAY + 3600
+    let end: i64 = last_sunday(year, 10) * SECONDS_PER_DAY + 3600
+    utc >= start && utc < end
+}
+
+/// The standard offset of an IANA zone that follows the EU daylight-saving rule.
+priv fn eu_standard_offset(name: str) -> Option<i64> {
+    let western: [str; 7] = ["Europe/London", "Europe/Dublin", "Europe/Lisbon", "Atlantic/Canary", "Atlantic/Madeira", "Atlantic/Faroe", "WET"]
+    let central: [str; 24] = ["Europe/Paris", "Europe/Berlin", "Europe/Rome", "Europe/Madrid", "Europe/Amsterdam", "Europe/Brussels", "Europe/Vienna", "Europe/Prague", "Europe/Warsaw", "Europe/Stockholm", "Europe/Oslo", "Europe/Copenhagen", "Europe/Zurich", "Europe/Budapest", "Europe/Belgrade", "Europe/Bratislava", "Europe/Ljubljana", "Europe/Zagreb", "Europe/Luxembourg", "Europe/Malta", "Europe/Monaco", "Europe/Andorra", "Europe/Tirane", "CET"]
+    let eastern: [str; 11] = ["Europe/Athens", "Europe/Helsinki", "Europe/Bucharest", "Europe/Sofia", "Europe/Riga", "Europe/Tallinn", "Europe/Vilnius", "Europe/Kiev", "Europe/Kyiv", "Asia/Nicosia", "EET"]
+    for z in western {
+        if z == name { return .Some(0) }
+    }
+    for z in central {
+        if z == name { return .Some(3600) }
+    }
+    for z in eastern {
+        if z == name { return .Some(7200) }
+    }
+    if name == "Europe/Nicosia" { return .Some(7200) }
+    .None
+}
+
+/// Hours east of UTC written as `+2`, `-3.5`, `+05:30` or `2`, in seconds, within ±14 hours.
+priv fn parse_hours_offset(text: str) -> Option<i64> {
+    let t: str = text.trim()
+    if t.is_empty() { return .None }
+    let sign: i64 = 1
+    let at: u64 = 0
+    if t.byte(0) == '+' { at = 1 } else if t.byte(0) == '-' { sign = -1; at = 1 }
+    let body: str = t[at..]
+    let hours: u64 = 0
+    let minutes: u64 = 0
+    if find_text(body, ":") is .Some(colon) {
+        let .Some(h) = parse_decimal(body[0..colon]) else { return .None }
+        let .Some(m) = parse_decimal(body[colon + 1..]) else { return .None }
+        if m > 59 { return .None }
+        hours = h
+        minutes = m
+    } else if find_text(body, ".") is .Some(dot) {
+        let .Some(h) = parse_decimal(body[0..dot]) else { return .None }
+        let frac: str = body[dot + 1..]
+        hours = h
+        if frac == "5" { minutes = 30 } else if frac == "75" { minutes = 45 } else if frac == "25" { minutes = 15 } else if frac != "0" && frac != "00" { return .None }
+    } else {
+        let .Some(h) = parse_decimal(body) else { return .None }
+        hours = h
+    }
+    if hours > 14 { return .None }
+    .Some(sign * (hours * 3600 + minutes * 60).to_i64())
+}
+
+/// Days since 1970-01-01 of the last Sunday in `month` of `year`.
+priv fn last_sunday(year: i64, month: i64) -> i64 {
+    let last: i64 = days_from_civil(year, month, days_in_month(year, month).to_i64())
+    let weekday: i64 = floor_mod(last + 4, 7)
+    last - weekday
+}
+
+priv fn days_in_month(year: i64, month: i64) -> u64 {
+    if month == 2 {
+        let leap: bool = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+        return if leap { 29 } else { 28 }
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+/// Howard Hinnant's `days_from_civil`: days since 1970-01-01 for a proleptic Gregorian date.
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y: i64 = if month <= 2 { year - 1 } else { year }
+    let era: i64 = floor_div(y, 400)
+    let yoe: i64 = y - era * 400
+    let mp: i64 = if month > 2 { month - 3 } else { month + 9 }
+    let doy: i64 = (153 * mp + 2) / 5 + day - 1
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Howard Hinnant's `civil_from_days`: `(year, month, day)` for days since 1970-01-01.
+priv fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z: i64 = days + 719468
+    let era: i64 = floor_div(z, 146097)
+    let doe: i64 = z - era * 146097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let day: i64 = doy - (153 * mp + 2) / 5 + 1
+    let month: i64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year: i64 = yoe + era * 400 + if month <= 2 { 1 } else { 0 }
+    (year, month, day)
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    if (a % b != 0) && ((a < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+priv fn floor_mod(a: i64, b: i64) -> i64 {
+    a - floor_div(a, b) * b
+}
+
+priv fn push_padded(mut out: str, value: i64, width: u64) {
+    let digits: str = "$value"
+    let pad: u64 = if digits.len() < width { width - digits.len() } else { 0 }
+    for _i in 0..pad { out.push("0") }
+    out.push(digits)
+}

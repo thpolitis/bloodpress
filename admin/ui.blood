@@ -1,0 +1,320 @@
+/// Page chrome and form widgets. Markup is written through `http.HtmlBuf`: static fragments with
+/// `raw`, every value with `text` or `attr`, so nothing a user typed can become markup.
+namespace bloodpress.admin
+
+priv const ADMIN_CSS: str = r#"
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;background:#f4f5f7;color:#1d2327}
+a{color:#2259b5;text-decoration:none}a:hover{text-decoration:underline}
+.bar{display:flex;align-items:center;gap:18px;padding:10px 20px;background:#1d2327;color:#f0f0f1}
+.bar a{color:#f0f0f1}.bar .brand{font-weight:700;margin-right:12px}.bar .on{color:#72aee6}
+.bar form{margin-left:auto}.bar .who{margin-left:auto;color:#a7aaad}.bar .who+form{margin-left:0}
+main{max-width:1100px;margin:24px auto;padding:0 20px}
+h1{font-size:24px;margin:0 0 16px}h2{font-size:18px;margin:24px 0 10px}
+.card{background:#fff;border:1px solid #dcdcde;border-radius:8px;padding:18px;margin-bottom:18px}
+table{width:100%;border-collapse:collapse;background:#fff;border:1px solid #dcdcde}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #f0f0f1;vertical-align:top}
+th{background:#f6f7f7;font-weight:600}
+label{display:block;font-weight:600;margin:12px 0 4px}
+input[type=text],input[type=password],input[type=email],input[type=number],input[type=datetime-local],select,textarea{width:100%;padding:7px 9px;border:1px solid #8c8f94;border-radius:4px;font:inherit;background:#fff}
+textarea{min-height:120px}textarea.content{min-height:380px;font-family:ui-monospace,Menlo,monospace;font-size:13px}
+.grid{display:grid;grid-template-columns:1fr 300px;gap:18px}
+@media(max-width:800px){.grid{grid-template-columns:1fr}}
+button,.button{display:inline-block;padding:7px 14px;border:1px solid #2271b1;border-radius:4px;background:#2271b1;color:#fff;font:inherit;cursor:pointer}
+button.secondary{background:#f6f7f7;color:#2271b1}button.danger{background:#b32d2e;border-color:#b32d2e}
+.bar button{background:transparent;border-color:#50575e;color:#f0f0f1;padding:3px 10px}
+.inline{display:inline;margin:0}
+.notice{padding:10px 14px;border-left:4px solid #00a32a;background:#fff;margin-bottom:16px}
+.notice.error{border-color:#d63638}
+.muted{color:#646970}.tabs a{margin-right:12px}.tabs a.on{font-weight:700;color:#1d2327}
+.checks{max-height:220px;overflow:auto;border:1px solid #dcdcde;padding:6px 10px;border-radius:4px}
+.checks label{font-weight:400;margin:2px 0}
+.pager{margin:12px 0}.pager a,.pager span{margin-right:10px}
+.media{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:12px}
+.media figure{margin:0;background:#fff;border:1px solid #dcdcde;border-radius:6px;padding:8px;font-size:13px;overflow-wrap:anywhere}
+.media img{width:100%;height:120px;object-fit:cover;background:#f0f0f1;display:block;margin-bottom:6px}
+.stats{display:flex;flex-wrap:wrap;gap:12px}.stats div{background:#fff;border:1px solid #dcdcde;border-radius:6px;padding:10px 16px}
+.stats b{display:block;font-size:22px}
+.login{max-width:360px;margin:80px auto}
+"#
+
+/// Navigation entries: path under `PREFIX`, label, capability needed.
+priv fn nav_items() -> Vec<(str, str, Cap)> {
+    [
+        ("", "Dashboard", Cap.AccessAdmin),
+        ("/posts", "Posts", Cap.EditPosts),
+        ("/pages", "Pages", Cap.EditPages),
+        ("/media", "Media", Cap.ViewMedia),
+        ("/categories", "Categories", Cap.ManageTerms),
+        ("/tags", "Tags", Cap.ManageTerms),
+        ("/users", "Users", Cap.ManageUsers),
+        ("/settings", "Settings", Cap.ManageSettings),
+    ]
+}
+
+/// `PREFIX` followed by `path`.
+pub fn admin_url(path: str) -> str {
+    let out: str = PREFIX
+    out.push(path)
+    out
+}
+
+/// Starts a full admin page for `auth`: head, top bar with the sections `auth` may see (the
+/// `section` one highlighted), and the opening of `<main>` with `title`.
+pub fn page_start(auth: Auth, section: str, title: str) -> http.HtmlBuf {
+    let b: http.HtmlBuf = http.HtmlBuf.with_capacity(16384)
+    head_into(mut b, title)
+    b.raw(r#"<body><nav class="bar"><span class="brand">bloodpress</span>"#)
+    let role: Role = role_of(auth.user)
+    for item in nav_items() {
+        if !can(role, item.2) { continue }
+        b.raw("<a")
+        let _ = b.attr_url("href", admin_url(item.0))
+        if item.0 == section { b.raw(r#" class="on""#) }
+        b.raw(">")
+        b.text(item.1)
+        b.raw("</a>")
+    }
+    b.raw(r#"<span class="who">"#)
+    link_into(mut b, admin_url("/users/${auth.user.id}"), if auth.user.display_name.is_empty() { auth.user.login.clone() } else { auth.user.display_name.clone() })
+    b.raw("</span>")
+    form_open(mut b, admin_url("/logout"), auth, "inline")
+    b.raw(r#"<button type="submit">Log out</button></form></nav><main><h1>"#)
+    b.text(title)
+    b.raw("</h1>")
+    b
+}
+
+/// Starts a page with no navigation (login, errors before sign-in).
+pub fn bare_page_start(title: str) -> http.HtmlBuf {
+    let b: http.HtmlBuf = http.HtmlBuf.with_capacity(4096)
+    head_into(mut b, title)
+    b.raw(r#"<body><main class="login"><h1>"#)
+    b.text(title)
+    b.raw("</h1>")
+    b
+}
+
+priv fn head_into(mut b: http.HtmlBuf, title: str) {
+    b.raw(r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex, nofollow"><title>"#)
+    b.text(title)
+    b.raw(" ‹ bloodpress admin</title><style>")
+    b.raw(ADMIN_CSS)
+    b.raw("</style></head>")
+}
+
+/// Closes the page and wraps it in a response with the admin security headers.
+pub fn page_finish(move b: http.HtmlBuf, status: u16) -> http.Response {
+    b.raw("</main></body></html>")
+    with_security_headers(http.Response.html(status, b.finish()))
+}
+
+/// Headers every admin answer carries: no caching, no framing, no sniffing, and a CSP that
+/// forbids every script and only allows the inline stylesheet.
+pub fn with_security_headers(move r: http.Response) -> http.Response {
+    r.with_header("Cache-Control", "no-store")
+        .with_header("X-Frame-Options", "DENY")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "same-origin")
+        .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' https: data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+}
+
+/// A `303 See Other` to `location` (always an admin path built by this package).
+pub fn redirect(location: str) -> http.Response {
+    with_security_headers(http.Response.status(303).with_header("Location", location))
+}
+
+/// A small page with `status`, a title and one message.
+pub fn message_page(status: u16, title: str, message: str) -> http.Response {
+    let b: http.HtmlBuf = bare_page_start(title)
+    b.raw("<p>")
+    b.text(message)
+    b.raw("</p><p><a")
+    let _ = b.attr_url("href", admin_url("/"))
+    b.raw(">Back to the dashboard</a></p>")
+    page_finish(move b, status)
+}
+
+pub fn forbidden() -> http.Response {
+    message_page(403, "Forbidden", "You are not allowed to do that, or the form expired. Reload the page and try again.")
+}
+
+pub fn not_found() -> http.Response {
+    message_page(404, "Not found", "Nothing here.")
+}
+
+/// A success or error banner.
+pub fn notice_into(mut b: http.HtmlBuf, text: str, is_error: bool) {
+    if text.is_empty() { return }
+    b.raw(if is_error { r#"<div class="notice error">"# } else { r#"<div class="notice">"# })
+    b.text(text)
+    b.raw("</div>")
+}
+
+/// Every error in `errors` as one error banner.
+pub fn errors_into(mut b: http.HtmlBuf, errors: Vec<str>) {
+    if errors.is_empty() { return }
+    b.raw(r#"<div class="notice error">"#)
+    for e in errors {
+        b.text(e)
+        b.raw("<br>")
+    }
+    b.raw("</div>")
+}
+
+/// The fixed text for a `?msg=` code; unknown codes show nothing, so the query cannot inject text.
+pub fn flash_text(code: str) -> str {
+    match code {
+        "saved" => "Saved.",
+        "created" => "Created.",
+        "trashed" => "Moved to the trash.",
+        "restored" => "Restored from the trash.",
+        "deleted" => "Deleted permanently.",
+        "password" => "Password changed.",
+        "logged_out" => "You are logged out.",
+        _ => "",
+    }
+}
+
+/// `<form method="post" action=..>` plus the CSRF field for `auth`.
+pub fn form_open(mut b: http.HtmlBuf, action: str, auth: Auth, class: str) {
+    b.raw(r#"<form method="post""#)
+    let _ = b.attr_url("action", action)
+    if !class.is_empty() { let _ = b.attr("class", class) }
+    b.raw(">")
+    hidden_into(mut b, CSRF_FIELD, csrf_token(auth.token))
+}
+
+pub fn hidden_into(mut b: http.HtmlBuf, name: str, value: str) {
+    b.raw(r#"<input type="hidden""#)
+    let _ = b.attr("name", name)
+    let _ = b.attr("value", value)
+    b.raw(">")
+}
+
+/// One labelled form control. `kind` is the `<input>` type (`text`, `email`, `password`,
+/// `number`, `datetime-local`); `class` applies to textareas.
+@derive(Eq, Show)
+pub struct Field {
+    pub label: str
+    pub name: str
+    pub kind: str = "text"
+    pub value: str = ""
+    pub class: str = ""
+}
+
+/// A labelled `<input>`; password inputs never echo their value.
+pub fn input_into(mut b: http.HtmlBuf, f: Field) {
+    let label = f.label
+    let name = f.name
+    let kind = f.kind
+    let value = f.value
+    b.raw("<label")
+    let _ = b.attr("for", "f-$name")
+    b.raw(">")
+    b.text(label)
+    b.raw("</label><input")
+    let _ = b.attr("type", kind)
+    let _ = b.attr("id", "f-$name")
+    let _ = b.attr("name", name)
+    if kind != "password" { let _ = b.attr("value", value) }
+    if kind == "password" { b.raw(r#" autocomplete="new-password""#) }
+    b.raw(">")
+}
+
+/// A labelled `<textarea>` holding `f.value`.
+pub fn textarea_into(mut b: http.HtmlBuf, f: Field) {
+    let label = f.label
+    let name = f.name
+    let value = f.value
+    let class = f.class
+    b.raw("<label")
+    let _ = b.attr("for", "f-$name")
+    b.raw(">")
+    b.text(label)
+    b.raw("</label><textarea")
+    let _ = b.attr("id", "f-$name")
+    let _ = b.attr("name", name)
+    if !class.is_empty() { let _ = b.attr("class", class) }
+    b.raw(">")
+    b.text(value)
+    b.raw("</textarea>")
+}
+
+/// A labelled `<select>` over `(value, label)` options with `selected` chosen.
+pub fn select_into(mut b: http.HtmlBuf, label: str, name: str, options: Vec<(str, str)>, selected: str) {
+    b.raw("<label")
+    let _ = b.attr("for", "f-$name")
+    b.raw(">")
+    b.text(label)
+    b.raw("</label><select")
+    let _ = b.attr("id", "f-$name")
+    let _ = b.attr("name", name)
+    b.raw(">")
+    for opt in options {
+        b.raw("<option")
+        let _ = b.attr("value", opt.0)
+        if opt.0 == selected { b.raw(" selected") }
+        b.raw(">")
+        b.text(opt.1)
+        b.raw("</option>")
+    }
+    b.raw("</select>")
+}
+
+/// `<a href=..>text</a>`.
+pub fn link_into(mut b: http.HtmlBuf, href: str, text: str) {
+    b.raw("<a")
+    let _ = b.attr_url("href", href)
+    b.raw(">")
+    b.text(text)
+    b.raw("</a>")
+}
+
+/// A one-button POST form (trash, restore, delete) with CSRF protection.
+pub fn action_button_into(mut b: http.HtmlBuf, action: str, auth: Auth, label: str, style: str) {
+    form_open(mut b, action, auth, "inline")
+    b.raw(r#"<button type="submit""#)
+    if !style.is_empty() { let _ = b.attr("class", style) }
+    b.raw(">")
+    b.text(label)
+    b.raw("</button></form>")
+}
+
+/// `text` percent-encoded for a query value.
+pub fn url_encode(text: str) -> str {
+    let out: str = ""
+    let hex: str = "0123456789ABCDEF"
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        let plain: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if plain {
+            out.push_byte(c & 127)
+        } else {
+            out.push("%")
+            out.push_byte(hex.byte((c >> 4).to_u64()) & 127)
+            out.push_byte(hex.byte((c & 0x0f).to_u64()) & 127)
+        }
+    }
+    out
+}
+
+/// Previous/next links for page `page` of `total_pages`, keeping `base_query` (already encoded,
+/// may be empty) in every link.
+pub fn pager_into(mut b: http.HtmlBuf, base_path: str, base_query: str, page: i64, total_pages: i64) {
+    if total_pages <= 1 { return }
+    b.raw(r#"<div class="pager">"#)
+    let sep: str = if base_query.is_empty() { "?" } else { "&" }
+    if page > 1 {
+        link_into(mut b, "$base_path?$base_query${sep}paged=${page - 1}", "‹ Previous")
+    }
+    b.raw("<span>Page ")
+    b.i64(page)
+    b.raw(" of ")
+    b.i64(total_pages)
+    b.raw("</span>")
+    if page < total_pages {
+        link_into(mut b, "$base_path?$base_query${sep}paged=${page + 1}", "Next ›")
+    }
+    b.raw("</div>")
+}

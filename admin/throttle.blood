@@ -1,0 +1,78 @@
+/// Login throttling, stored in the `options` table (no in-memory map can grow without bound, and
+/// it survives restarts). Each failure increments a counter named
+/// `_bp_login_fail:<window>:<key>`, where `<window>` is the zero-padded throttle window number and
+/// `<key>` a SHA-256 prefix of the lowercased login and client address, so untrusted text never
+/// becomes part of a stored name. A login is refused while the current and previous windows
+/// together hold `max_login_failures`. Old windows are purged on every failure, and at most
+/// `MAX_TRACKED_KEYS` counters exist per window.
+namespace bloodpress.admin
+
+priv const THROTTLE_PREFIX: str = "_bp_login_fail:"
+priv const MAX_TRACKED_KEYS: i64 = 20000
+
+/// Whether `login` from `address` is currently locked out.
+pub fn login_locked(login: str, address: str, cfg: Config) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    recent_failures(login, address, cfg)? >= cfg.max_login_failures
+}
+
+/// Failures counted for `login` from `address` in the current and previous window.
+pub fn recent_failures(login: str, address: str, cfg: Config) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let window: i64 = current_window(cfg)
+    let key: str = throttle_key(login, address)
+    stored_count(throttle_name(window, key))? + stored_count(throttle_name(window - 1, key))?
+}
+
+/// Counts one failed login for `login` from `address`.
+pub fn record_login_failure(login: str, address: str, cfg: Config) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let window: i64 = current_window(cfg)
+    let prefix: str = THROTTLE_PREFIX
+    let cutoff: str = throttle_name(window - 1, "")
+    let _ = sql"DELETE FROM options WHERE name >= $prefix AND name < $cutoff".exec()?
+    let name: str = throttle_name(window, throttle_key(login, address))
+    let current: i64 = stored_count(name)?
+    if current == 0 {
+        let low: str = throttle_name(window, "")
+        let high: str = low[0..low.len() - 1].clone()
+        high.push(";")
+        let tracked: i64 = sql"SELECT count(*) FROM options WHERE name >= $low AND name < $high".scalar<i64>()?
+        if tracked >= MAX_TRACKED_KEYS { return }
+    }
+    bloodpress.core.set_option(name, "${current + 1}")?
+}
+
+/// Forgets the failures of `login` from `address` after a successful login.
+pub fn clear_login_failures(login: str, address: str, cfg: Config) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let window: i64 = current_window(cfg)
+    let key: str = throttle_key(login, address)
+    let current: str = throttle_name(window, key)
+    let previous: str = throttle_name(window - 1, key)
+    let _ = sql"DELETE FROM options WHERE name = $current OR name = $previous".exec()?
+}
+
+priv fn current_window(cfg: Config) -> i64 needs { std.sys.Clock } {
+    let width: i64 = if cfg.throttle_window_secs > 0 { cfg.throttle_window_secs } else { 900 }
+    now_epoch() / width
+}
+
+priv fn throttle_key(login: str, address: str) -> str {
+    let material: str = std.text.lower(login.trim())
+    material.push("\n")
+    material.push(address)
+    let bytes: [u8] = material
+    std.enc.hex_32(std.crypto.sha256(bytes))[0..32].clone()
+}
+
+priv fn throttle_name(window: i64, key: str) -> str {
+    let out: str = THROTTLE_PREFIX
+    let digits: str = "${if window < 0 { 0 } else { window }}"
+    for _i in digits.len()..12 { out.push("0") }
+    out.push(digits)
+    out.push(":")
+    out.push(key)
+    out
+}
+
+priv fn stored_count(name: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let .Some(raw) = bloodpress.core.option(name)? else { return 0 }
+    (parse_decimal(raw) ?? 0).to_i64()
+}

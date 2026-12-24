@@ -1,0 +1,55 @@
+/// The dashboard: entry counts by kind and status, and the most recently modified entries.
+namespace bloodpress.admin
+
+@derive(sql.Row)
+priv struct KindStatusCount {
+    priv kind: str
+    priv status: str
+    priv n: i64
+}
+
+pub fn dashboard(auth: Auth) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let own_only: bool = !can(role_of(auth.user), .EditOthersPosts)
+    let author_id: i64 = auth.user.id
+    let counts: Vec<KindStatusCount> = if own_only {
+        sql"SELECT kind, status, count(*) AS n FROM posts WHERE kind = 'post' AND author_id = $author_id GROUP BY kind, status ORDER BY kind, status".query_as<KindStatusCount>()?
+    } else {
+        sql"SELECT kind, status, count(*) AS n FROM posts WHERE kind IN ('post', 'page', 'attachment') GROUP BY kind, status ORDER BY kind, status".query_as<KindStatusCount>()?
+    }
+    let b: http.HtmlBuf = page_start(auth, "", "Dashboard")
+    b.raw(r#"<div class="stats">"#)
+    for c in counts {
+        b.raw("<div><b>")
+        b.i64(c.n)
+        b.raw("</b>")
+        b.text(c.kind)
+        b.raw(" · ")
+        b.text(c.status)
+        b.raw("</div>")
+    }
+    b.raw("</div><h2>Recently modified</h2>")
+    let recent: Vec<bloodpress.core.Post> = if own_only {
+        sql"SELECT id, kind, status, slug, title, content, excerpt, author_id, parent_id, menu_order, mime_type, guid, published_at, published_local, modified_at FROM posts WHERE kind = 'post' AND author_id = $author_id AND status <> 'trash' ORDER BY modified_at DESC, id DESC LIMIT 10".query_as<bloodpress.core.Post>()?
+    } else {
+        sql"SELECT id, kind, status, slug, title, content, excerpt, author_id, parent_id, menu_order, mime_type, guid, published_at, published_local, modified_at FROM posts WHERE kind IN ('post', 'page') AND status <> 'trash' ORDER BY modified_at DESC, id DESC LIMIT 10".query_as<bloodpress.core.Post>()?
+    }
+    if recent.is_empty() {
+        b.raw(r#"<p class="muted">No entries yet.</p>"#)
+    } else {
+        b.raw("<table><tr><th>Title</th><th>Kind</th><th>Status</th><th>Modified (UTC)</th></tr>")
+        for p in recent {
+            b.raw("<tr><td>")
+            let title: str = if p.title.is_empty() { "(no title)" } else { p.title.clone() }
+            if can_edit_post(auth.user, p) { link_into(mut b, admin_url("/edit/${p.id}"), title) } else { b.text(title) }
+            b.raw("</td><td>")
+            b.text(p.kind)
+            b.raw("</td><td>")
+            b.text(p.status)
+            b.raw("</td><td>")
+            b.text(p.modified_at)
+            b.raw("</td></tr>")
+        }
+        b.raw("</table>")
+    }
+    page_finish(move b, 200)
+}

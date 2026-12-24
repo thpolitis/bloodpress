@@ -1,0 +1,197 @@
+namespace bloodpress.admin
+
+test "login, dashboard, create, edit, trash, restore, delete, logout" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        set_test_time()
+        seed_site()?
+
+        let anonymous: http.Response = get("/bp-admin", "")?
+        assert anonymous.status == 303
+        assert location_of(anonymous) == "/bp-admin/login?next=%2Fbp-admin"
+
+        let cookie: str = login_as("admin", "correct horse")?
+        assert !cookie.is_empty()
+        let dash: http.Response = get("/bp-admin/", cookie)?
+        assert dash.status == 200
+        assert find_text(body_of(dash), "<h1>Dashboard</h1>") is .Some(_)
+        assert dash.header("content-security-policy") is .Some(_)
+        assert dash.header("cache-control") == .Some("no-store")
+
+        let token: str = csrf_for("/bp-admin/posts/new", cookie)?
+        assert token.len() == 64
+        let body: str = "_csrf=$token&post_title=${url_encode("Καλημέρα κόσμε")}&post_name=&content=%3Cp%3EHi%3C%2Fp%3E&excerpt=&post_status=publish&post_date=2026-07-15T12%3A00&tags_input=${url_encode("Νέα, test")}&thumbnail_id="
+        let created: http.Response = post("/bp-admin/posts/new", cookie, body)?
+        assert created.status == 303
+        let id: i64 = edited_id(location_of(created))
+        assert id > 0
+        let saved: bloodpress.core.Post = bloodpress.core.post(id)? ?? fail std.NotFound {}
+        assert saved.slug == "kalimera-kosme"
+        assert saved.status == "publish"
+        assert saved.published_local == "2026-07-15 12:00:00"
+        assert saved.published_at == "2026-07-15 09:00:00"
+        assert saved.author_id == (bloodpress.core.user_by_login("admin")? ?? fail std.NotFound {}).id
+        let tags: Vec<bloodpress.core.Term> = bloodpress.core.post_terms(id, "post_tag")?
+        assert tags.len() == 2 && tags[0].slug == "nea" && tags[1].slug == "test"
+
+        let editor: http.Response = get("/bp-admin/edit/$id", cookie)?
+        assert editor.status == 200
+        assert find_text(body_of(editor), "Καλημέρα κόσμε") is .Some(_)
+        assert find_text(body_of(editor), "2026-07-15T12:00") is .Some(_)
+
+        let edit_body: str = "_csrf=$token&post_title=Renamed&post_name=kalimera-kosme&content=x&excerpt=&post_status=draft&post_date=2026-07-15T12%3A00&tags_input=test"
+        let edited: http.Response = post("/bp-admin/edit/$id", cookie, edit_body)?
+        assert edited.status == 303 && location_of(edited) == "/bp-admin/edit/$id?msg=saved"
+        let after: bloodpress.core.Post = bloodpress.core.post(id)? ?? fail std.NotFound {}
+        assert after.title == "Renamed" && after.status == "draft" && after.slug == "kalimera-kosme"
+        assert bloodpress.core.post_terms(id, "post_tag")?.len() == 1
+
+        assert post("/bp-admin/edit/$id/trash", cookie, "_csrf=$token")?.status == 303
+        assert (bloodpress.core.post(id)? ?? fail std.NotFound {}).status == "trash"
+        let refused: http.Response = post("/bp-admin/edit/99/delete", cookie, "_csrf=$token")?
+        assert refused.status == 404
+        assert post("/bp-admin/edit/$id/restore", cookie, "_csrf=$token")?.status == 303
+        assert (bloodpress.core.post(id)? ?? fail std.NotFound {}).status == "draft"
+        assert post("/bp-admin/edit/$id/delete", cookie, "_csrf=$token")?.status == 409
+        assert post("/bp-admin/edit/$id/trash", cookie, "_csrf=$token")?.status == 303
+        assert post("/bp-admin/edit/$id/delete", cookie, "_csrf=$token")?.status == 303
+        assert bloodpress.core.post(id)? is .None
+
+        let out: http.Response = post("/bp-admin/logout", cookie, "_csrf=$token")?
+        assert out.status == 303
+        assert cookie_value(out, SESSION_COOKIE) == ""
+        assert set_cookies(out).len() == 1
+        assert get("/bp-admin/", cookie)?.status == 303
+    }
+}
+
+test "every state-changing POST requires the session CSRF token" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        set_test_time()
+        seed_site()?
+        let cookie: str = login_as("admin", "correct horse")?
+        let body: str = "post_title=Sneaky&post_status=publish"
+        assert post("/bp-admin/posts/new", cookie, body)?.status == 403
+        assert post("/bp-admin/posts/new", cookie, "_csrf=deadbeef&$body")?.status == 403
+        assert post("/bp-admin/settings", cookie, "_csrf=&blogname=x")?.status == 403
+        assert post("/bp-admin/logout", cookie, "")?.status == 403
+        assert bloodpress.core.count_posts(bloodpress.core.PostQuery { status: bloodpress.core.ANY_STATUS })? == 0
+        // another session's token does not work either
+        let other: str = login_as("eddie", "correct horse")?
+        let other_token: str = csrf_for("/bp-admin/posts/new", other)?
+        assert post("/bp-admin/posts/new", cookie, "_csrf=$other_token&$body")?.status == 403
+        // anonymous POSTs are refused outright
+        assert post("/bp-admin/posts/new", "", body)?.status == 403
+    }
+}
+
+test "the login form needs its double-submit token" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        set_test_time()
+        seed_site()?
+        let missing: http.Response = post("/bp-admin/login", "", "log=admin&pwd=correct+horse")?
+        assert missing.status == 403
+        assert cookie_value(missing, SESSION_COOKIE) == ""
+        let form: http.Response = get("/bp-admin/login", "")?
+        let token: str = cookie_value(form, LOGIN_CSRF_COOKIE)
+        assert is_token_shape(token)
+        let mismatched: http.Response = post("/bp-admin/login", "$LOGIN_CSRF_COOKIE=$token", "_login_csrf=x&log=admin&pwd=correct+horse")?
+        assert mismatched.status == 403
+    }
+}
+
+test "session cookie attributes" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        set_test_time()
+        seed_site()?
+        let form: http.Response = get("/bp-admin/login", "")?
+        let token: str = cookie_value(form, LOGIN_CSRF_COOKIE)
+        let answer: http.Response = post("/bp-admin/login", "$LOGIN_CSRF_COOKIE=$token", "_login_csrf=$token&log=admin&pwd=correct+horse&next=%2Fbp-admin%2Fsettings")?
+        assert answer.status == 303
+        assert location_of(answer) == "/bp-admin/settings"
+        let session_line: str = ""
+        for c in set_cookies(answer) {
+            if c.starts_with("bp_session=") { session_line = c.clone() }
+        }
+        assert find_text(session_line, "Path=/bp-admin") is .Some(_)
+        assert find_text(session_line, "HttpOnly") is .Some(_)
+        assert find_text(session_line, "SameSite=Lax") is .Some(_)
+        assert find_text(session_line, "Max-Age=1209600") is .Some(_)
+        // plain http to localhost is not Secure under CookieSecurity.Auto
+        assert find_text(session_line, "Secure") is .None
+        let stored: i64 = sql"SELECT count(*) FROM sessions".scalar<i64>()?
+        assert stored == 1
+        let raw: str = cookie_value(answer, SESSION_COOKIE)
+        let hashed: str = token_hash(raw)
+        assert sql"SELECT count(*) FROM sessions WHERE token_hash = $hashed".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM sessions WHERE token_hash = $raw".scalar<i64>()? == 0
+    }
+}
+
+test "imported phpass and bcrypt hashes log in and are rehashed to argon2id" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        set_test_time()
+        seed_site()?
+        let _ = bloodpress.core.save_user(bloodpress.core.User { login: "legacy", role: "editor", password_hash: r"$P$BABCDEFGHAVUivNCqpGnfR.LO3HL.G0" })?
+        let _ = bloodpress.core.save_user(bloodpress.core.User { login: "modern", role: "editor", password_hash: r"$wp$2y$04$1KiUNVbObCYxKETzTwaLP.WQ6bstZeN6JIJJalaHOF6ATSfBnFSRq" })?
+        let _ = bloodpress.core.save_user(bloodpress.core.User { login: "weird", role: "editor", password_hash: r"$1$abc$def" })?
+        assert !login_as("legacy", "password")?.is_empty()
+        let legacy: bloodpress.core.User = bloodpress.core.user_by_login("legacy")? ?? fail std.NotFound {}
+        assert hash_kind(legacy.password_hash) == .Argon2id
+        assert verify_password("password", legacy.password_hash, TEST_HASH) == .Match { rehash: false }
+        assert !login_as("modern", "password")?.is_empty()
+        assert hash_kind((bloodpress.core.user_by_login("modern")? ?? fail std.NotFound {}).password_hash) == .Argon2id
+        assert login_as("weird", "anything")?.is_empty()
+        let form: http.Response = get("/bp-admin/login", "")?
+        let token: str = cookie_value(form, LOGIN_CSRF_COOKIE)
+        let answer: http.Response = post("/bp-admin/login", "$LOGIN_CSRF_COOKIE=$token", "_login_csrf=$token&log=weird&pwd=anything")?
+        assert find_text(body_of(answer), "set-password") is .Some(_)
+    }
+}
+
+test "failed logins are throttled per login" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        set_test_time()
+        seed_site()?
+        for _i in 0..5 {
+            assert login_as("admin", "wrong password")?.is_empty()
+        }
+        assert recent_failures("admin", "", test_config())? == 5
+        // even the right password is refused while locked
+        let form: http.Response = get("/bp-admin/login", "")?
+        let token: str = cookie_value(form, LOGIN_CSRF_COOKIE)
+        let locked: http.Response = post("/bp-admin/login", "$LOGIN_CSRF_COOKIE=$token", "_login_csrf=$token&log=ADMIN&pwd=correct+horse")?
+        assert locked.status == 429
+        // other accounts are unaffected
+        assert !login_as("eddie", "correct horse")?.is_empty()
+        // two windows later the counter has aged out
+        std.sys.Clock.Test.advance(std.time.seconds(1800))
+        assert !login_as("admin", "correct horse")?.is_empty()
+        assert recent_failures("admin", "", test_config())? == 0
+    }
+}
+
+test "unknown users and wrong passwords get the same answer" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        set_test_time()
+        seed_site()?
+        let form: http.Response = get("/bp-admin/login", "")?
+        let token: str = cookie_value(form, LOGIN_CSRF_COOKIE)
+        let unknown: http.Response = post("/bp-admin/login", "$LOGIN_CSRF_COOKIE=$token", "_login_csrf=$token&log=nobody&pwd=whatever1")?
+        let wrong: http.Response = post("/bp-admin/login", "$LOGIN_CSRF_COOKIE=$token", "_login_csrf=$token&log=admin&pwd=whatever1")?
+        assert unknown.status == 401 && wrong.status == 401
+        assert find_text(body_of(unknown), "Unknown username or incorrect password.") is .Some(_)
+        assert find_text(body_of(wrong), "Unknown username or incorrect password.") is .Some(_)
+        // login by email works
+        let by_email: http.Response = post("/bp-admin/login", "$LOGIN_CSRF_COOKIE=$token", "_login_csrf=$token&log=ED%40example.com&pwd=correct+horse")?
+        assert by_email.status == 303
+    }
+}
+
+test "subscribers cannot sign in to the admin" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        set_test_time()
+        seed_site()?
+        assert login_as("subby", "correct horse")?.is_empty()
+        assert sql"SELECT count(*) FROM sessions".scalar<i64>()? == 0
+    }
+}

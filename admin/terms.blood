@@ -1,0 +1,186 @@
+/// Categories and tags: list with an add form, edit, delete.
+namespace bloodpress.admin
+
+priv const MAX_TERM_NAME_BYTES: u64 = 200
+priv const MAX_TERM_DESCRIPTION_BYTES: u64 = 10000
+
+priv fn taxonomy_label(taxonomy: str, plural: bool) -> str {
+    if taxonomy == "category" { if plural { "Categories" } else { "Category" } } else { if plural { "Tags" } else { "Tag" } }
+}
+
+priv fn taxonomy_path(taxonomy: str) -> str {
+    if taxonomy == "category" { admin_url("/categories") } else { admin_url("/tags") }
+}
+
+/// The values of the term form.
+priv struct TermInput {
+    priv name: str
+    priv slug: str
+    priv description: str
+    priv parent_id: i64
+}
+
+/// The term list for `taxonomy` with its add form.
+pub fn term_list(auth: Auth, taxonomy: str, notice: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if !can(role_of(auth.user), .ManageTerms) { return forbidden() }
+    term_list_page(auth, taxonomy, notice, [], TermInput { name: "", slug: "", description: "", parent_id: 0 }, 200)?
+}
+
+priv fn term_list_page(auth: Auth, taxonomy: str, notice: str, errors: Vec<str>, input: TermInput, status: u16) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<bloodpress.core.Term> = bloodpress.core.terms(taxonomy)?
+    let section: str = if taxonomy == "category" { "/categories" } else { "/tags" }
+    let b: http.HtmlBuf = page_start(auth, section, taxonomy_label(taxonomy, true))
+    notice_into(mut b, notice, false)
+    errors_into(mut b, errors)
+    b.raw(r#"<div class="grid"><div>"#)
+    if rows.is_empty() {
+        b.raw(r#"<p class="muted">None yet.</p>"#)
+    } else {
+        b.raw("<table><tr><th>Name</th><th>Slug</th><th>Posts</th></tr>")
+        for t in rows {
+            b.raw("<tr><td>")
+            link_into(mut b, admin_url("/terms/${t.id}"), if t.name.is_empty() { t.slug.clone() } else { t.name.clone() })
+            b.raw("</td><td>")
+            b.text(t.slug)
+            b.raw("</td><td>")
+            b.i64(t.count)
+            b.raw("</td></tr>")
+        }
+        b.raw("</table>")
+    }
+    b.raw(r#"</div><div><div class="card"><h2>Add new</h2>"#)
+    form_open(mut b, taxonomy_path(taxonomy), auth, "")
+    term_fields_into(mut b, taxonomy, input, 0, rows)
+    b.raw(r#"<p><button type="submit">Add</button></p></form></div></div></div>"#)
+    page_finish(move b, status)
+}
+
+priv fn term_fields_into(mut b: http.HtmlBuf, taxonomy: str, input: TermInput, self_id: i64, all: Vec<bloodpress.core.Term>) {
+    input_into(mut b, Field { label: "Name", name: "name", kind: "text", value: input.name.clone() })
+    input_into(mut b, Field { label: "Slug (leave empty to derive it from the name)", name: "slug", kind: "text", value: input.slug.clone() })
+    if taxonomy == "category" {
+        let parents: Vec<(str, str)> = [("0", "(none)")]
+        for t in all {
+            if t.id != self_id { parents.push(("${t.id}", t.name.clone())) }
+        }
+        select_into(mut b, "Parent", "parent_id", parents, "${input.parent_id}")
+    }
+    textarea_into(mut b, Field { label: "Description", name: "description", value: input.description.clone(), class: "" })
+}
+
+/// Reads and validates the term form; `self_id` is 0 for a new term.
+priv fn read_term_input(taxonomy: str, f: Fields, self_id: i64, mut errors: Vec<str>) -> TermInput needs { sql.Db } fails { sql.Error } {
+    let name: str = clip(f.trimmed("name"), MAX_TERM_NAME_BYTES)
+    let slug_raw: str = f.trimmed("slug")
+    let slug: str = slugify(if slug_raw.is_empty() { name.clone() } else { slug_raw.clone() })
+    let description: str = clip(f.get("description"), MAX_TERM_DESCRIPTION_BYTES)
+    if name.is_empty() { errors.push("The name is required.") }
+    if slug.is_empty() && !name.is_empty() { errors.push("The slug must contain at least one letter or digit.") }
+    if !slug.is_empty() {
+        if bloodpress.core.term_by_slug(taxonomy, slug)? is .Some(other) && other.id != self_id {
+            errors.push("Another ${taxonomy_label(taxonomy, false)} already uses that slug.")
+        }
+    }
+    let parent_id: i64 = 0
+    if taxonomy == "category" {
+        let parent_text: str = f.trimmed("parent_id")
+        if !parent_text.is_empty() && parent_text != "0" {
+            if parse_id(parent_text) is .Some(pid) && valid_term_parent(pid, self_id)? {
+                parent_id = pid
+            } else {
+                errors.push("Choose a valid parent.")
+            }
+        }
+    }
+    TermInput { name, slug, description, parent_id }
+}
+
+/// Whether category `candidate` can parent category `self_id` without a cycle.
+priv fn valid_term_parent(candidate: i64, self_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if candidate == self_id { return false }
+    let .Some(t) = bloodpress.core.term(candidate)? else { return false }
+    if t.taxonomy != "category" { return false }
+    let cursor: i64 = t.parent_id
+    for _depth in 0..32 {
+        if cursor == 0 { return true }
+        if cursor == self_id { return false }
+        let .Some(up) = bloodpress.core.term(cursor)? else { return true }
+        cursor = up.parent_id
+    }
+    false
+}
+
+pub fn term_create(auth: Auth, taxonomy: str, f: Fields) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if !can(role_of(auth.user), .ManageTerms) { return forbidden() }
+    let errors: Vec<str> = []
+    let input: TermInput = read_term_input(taxonomy, f, 0, mut errors)?
+    if !errors.is_empty() { return term_list_page(auth, taxonomy, "", errors, input, 422)? }
+    let _ = bloodpress.core.save_term(bloodpress.core.Term {
+        taxonomy: taxonomy.clone(),
+        slug: input.slug.clone(),
+        name: input.name.clone(),
+        description: input.description.clone(),
+        parent_id: input.parent_id,
+    })?
+    redirect("${taxonomy_path(taxonomy)}?msg=created")
+}
+
+pub fn term_edit_form(auth: Auth, id: i64, notice: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if !can(role_of(auth.user), .ManageTerms) { return forbidden() }
+    let .Some(t) = editable_term(id)? else { return not_found() }
+    let input: TermInput = TermInput { name: t.name.clone(), slug: t.slug.clone(), description: t.description.clone(), parent_id: t.parent_id }
+    term_edit_page(auth, t, input, notice, [], 200)?
+}
+
+priv fn term_edit_page(auth: Auth, t: bloodpress.core.Term, input: TermInput, notice: str, errors: Vec<str>, status: u16) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let section: str = if t.taxonomy == "category" { "/categories" } else { "/tags" }
+    let b: http.HtmlBuf = page_start(auth, section, "Edit ${taxonomy_label(t.taxonomy, false)}")
+    notice_into(mut b, notice, false)
+    errors_into(mut b, errors)
+    b.raw(r#"<div class="card">"#)
+    form_open(mut b, admin_url("/terms/${t.id}"), auth, "")
+    term_fields_into(mut b, t.taxonomy, input, t.id, bloodpress.core.terms(t.taxonomy)?)
+    b.raw(r#"<p><button type="submit">Save</button></p></form></div><p>"#)
+    action_button_into(mut b, admin_url("/terms/${t.id}/delete"), auth, "Delete", "danger")
+    b.raw(" ")
+    link_into(mut b, taxonomy_path(t.taxonomy), "Back to the list")
+    b.raw("</p>")
+    page_finish(move b, status)
+}
+
+pub fn term_update(auth: Auth, id: i64, f: Fields) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if !can(role_of(auth.user), .ManageTerms) { return forbidden() }
+    let .Some(t) = editable_term(id)? else { return not_found() }
+    let errors: Vec<str> = []
+    let input: TermInput = read_term_input(t.taxonomy, f, id, mut errors)?
+    if !errors.is_empty() { return term_edit_page(auth, t, input, "", errors, 422)? }
+    let _ = bloodpress.core.save_term(bloodpress.core.Term {
+        slug: input.slug.clone(),
+        name: input.name.clone(),
+        description: input.description.clone(),
+        parent_id: input.parent_id,
+        ..t.clone()
+    })?
+    redirect(admin_url("/terms/$id?msg=saved"))
+}
+
+/// Deletes a term: its children move up to its parent, its post links and meta go with it. The
+/// default category cannot be deleted.
+pub fn term_delete(auth: Auth, id: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if !can(role_of(auth.user), .ManageTerms) { return forbidden() }
+    let .Some(t) = editable_term(id)? else { return not_found() }
+    let default_category: i64 = parse_id(bloodpress.core.option("default_category")? ?? "") ?? 0
+    if t.taxonomy == "category" && t.id == default_category {
+        return message_page(409, "Default category", "The default category cannot be deleted. Choose another default first.")
+    }
+    let taxonomy: str = t.taxonomy.clone()
+    bloodpress.core.delete_term(id)?
+    redirect("${taxonomy_path(taxonomy)}?msg=deleted")
+}
+
+/// The category or tag with `id`; other taxonomies are not managed here.
+priv fn editable_term(id: i64) -> Option<bloodpress.core.Term> needs { sql.Db } fails { sql.Error } {
+    let .Some(t) = bloodpress.core.term(id)? else { return .None }
+    if t.taxonomy != "category" && t.taxonomy != "post_tag" { return .None }
+    .Some(t)
+}

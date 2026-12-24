@@ -1,0 +1,76 @@
+/// Roles and capabilities, a subset of WordPress's: administrators can do everything, editors
+/// manage all content, authors manage their own posts, and every other role has no admin access.
+namespace bloodpress.admin
+
+@derive(Copy, Eq, Show)
+pub enum Role {
+    Administrator
+    Editor
+    Author
+    NoAccess
+}
+
+@derive(Copy, Eq, Show)
+pub enum Cap {
+    AccessAdmin
+    /// Write posts (their own, for authors).
+    EditPosts
+    EditOthersPosts
+    EditPages
+    ManageTerms
+    ViewMedia
+    ManageUsers
+    ManageSettings
+}
+
+/// The WordPress role names a user can be given, most powerful first.
+pub fn assignable_roles() -> Vec<str> {
+    ["administrator", "editor", "author", "contributor", "subscriber"]
+}
+
+pub fn is_known_role(role: str) -> bool {
+    assignable_roles().contains(role)
+}
+
+pub fn role_of(user: bloodpress.core.User) -> Role {
+    parse_role(user.role)
+}
+
+pub fn parse_role(role: str) -> Role {
+    if role == "administrator" { return .Administrator }
+    if role == "editor" { return .Editor }
+    if role == "author" { return .Author }
+    .NoAccess
+}
+
+pub fn can(role: Role, cap: Cap) -> bool {
+    match role {
+        .Administrator => true,
+        .Editor => !(cap is .ManageUsers | .ManageSettings),
+        .Author => cap is .AccessAdmin | .EditPosts | .ViewMedia,
+        .NoAccess => false,
+    }
+}
+
+/// Whether `user` may edit, trash, restore or delete `post`.
+pub fn can_edit_post(user: bloodpress.core.User, post: bloodpress.core.Post) -> bool {
+    let role: Role = role_of(user)
+    if post.kind == "page" { return can(role, .EditPages) }
+    if post.kind != "post" { return false }
+    if can(role, .EditOthersPosts) { return true }
+    can(role, .EditPosts) && post.author_id == user.id
+}
+
+/// Whether `user` may create entries of `kind`.
+pub fn can_create(user: bloodpress.core.User, kind: str) -> bool {
+    let role: Role = role_of(user)
+    if kind == "page" { return can(role, .EditPages) }
+    kind == "post" && can(role, .EditPosts)
+}
+
+/// Whether an author may move a post into `status`. Authors publish their own posts in WordPress,
+/// so only `private` (which hides content site-wide) is reserved for editors.
+pub fn can_set_status(user: bloodpress.core.User, status: str) -> bool {
+    if can(role_of(user), .EditOthersPosts) { return true }
+    status != "private"
+}

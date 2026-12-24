@@ -1,0 +1,97 @@
+/// Defensive parsing of untrusted text: numbers, form fields, query strings and cookies. Nothing
+/// here traps on hostile input; every failure is a `None` or a fallback.
+namespace bloodpress.admin
+
+priv const MAX_DECIMAL_DIGITS: u64 = 18
+
+/// `text` as an unsigned decimal of at most 18 digits (so it always fits `i64`), or `None` on an
+/// empty string, a sign, whitespace or any other byte.
+pub fn parse_decimal(text: view str) -> Option<u64> {
+    let n: u64 = text.len()
+    if n == 0 || n > MAX_DECIMAL_DIGITS { return .None }
+    let value: u64 = 0
+    for i in 0..n {
+        let b: u8 = text.byte(i)
+        if b < '0' || b > '9' { return .None }
+        value = value * 10 + (b - '0').to_u64()
+    }
+    .Some(value)
+}
+
+/// A positive row id from `text` (surrounding blanks allowed), or `None`.
+pub fn parse_id(text: str) -> Option<i64> {
+    let .Some(v) = parse_decimal(text.trim()) else { return .None }
+    if v == 0 { return .None }
+    .Some(v.to_i64())
+}
+
+/// `parse_decimal` clamped into `lo..=hi`, or `fallback` when `text` is not a number.
+pub fn parse_bounded(text: str, lo: i64, hi: i64, fallback: i64) -> i64 {
+    let .Some(v) = parse_decimal(text.trim()) else { return fallback }
+    let n: i64 = v.to_i64()
+    if n < lo { lo } else if n > hi { hi } else { n }
+}
+
+/// Decoded fields of a form body or query string.
+pub struct Fields {
+    pub pairs: Vec<(str, str)>
+}
+
+/// The fields of an `application/x-www-form-urlencoded` request body; non-UTF-8 bodies read as empty.
+pub fn form_fields(req: http.Request) -> Fields {
+    let text: str = std.bytes.to_str(req.body_bytes()) ?? ""
+    Fields { pairs: http.Form.parse(text) }
+}
+
+/// The fields of the request's `?query`.
+pub fn query_fields(req: http.Request) -> Fields {
+    let text: str = std.bytes.to_str(req.query()) ?? ""
+    Fields { pairs: http.Form.parse(text) }
+}
+
+/// The first value of `key`, or `""`.
+pub fn Fields.get(f: Fields, key: str) -> str {
+    http.Form.get_cloned(f.pairs, key) ?? ""
+}
+
+/// The first value of `key`, trimmed.
+pub fn Fields.trimmed(f: Fields, key: str) -> str {
+    f.get(key).trim()
+}
+
+/// Whether `key` was sent at all (a checkbox that is ticked).
+pub fn Fields.has(f: Fields, key: str) -> bool {
+    http.Form.get_view(f.pairs, key) is .Some(_)
+}
+
+/// Every value sent for `key`, in order (repeated checkboxes).
+pub fn Fields.all(f: Fields, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in f.pairs {
+        if pair.0 == key { out.push(pair.1.clone()) }
+    }
+    out
+}
+
+/// The value of cookie `name` on `req`, or `None`.
+pub fn request_cookie(req: http.Request, name: str) -> Option<str> {
+    let .Some(header) = req.header("cookie") else { return .None }
+    http.Cookie.get(header, name)
+}
+
+/// The request path as text (`""` when it is not UTF-8).
+pub fn request_path(req: http.Request) -> str {
+    std.bytes.to_str(req.path()) ?? ""
+}
+
+/// `text` cut to at most `max` bytes on a UTF-8 boundary.
+pub fn clip(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let end: u64 = text.floor_char_boundary(max)
+    text[0..end].clone()
+}
+
+/// The byte offset of the first `needle` in `text`, or `None`.
+pub fn find_text(text: str, needle: str) -> Option<u64> {
+    (try text.find(needle)).ok()
+}

@@ -1,0 +1,173 @@
+/// The admin area: everything under `PREFIX`. `handle` authenticates the request, enforces CSRF
+/// on every POST and dispatches to a screen.
+namespace bloodpress.admin
+
+/// URL prefix the admin owns.
+pub const PREFIX: str = "/bp-admin"
+
+/// The routes under `PREFIX`, decoded from the path.
+@derive(Eq, Show)
+pub enum Route {
+    Dashboard
+    Login
+    Logout
+    PostList { kind: str }
+    PostNew { kind: str }
+    PostEdit { id: i64 }
+    PostTrash { id: i64 }
+    PostRestore { id: i64 }
+    PostDelete { id: i64 }
+    TermList { taxonomy: str }
+    TermEdit { id: i64 }
+    TermDelete { id: i64 }
+    UserList
+    UserNew
+    UserEdit { id: i64 }
+    UserPassword { id: i64 }
+    Settings
+    Media
+    Unknown
+}
+
+/// Answers a request under `PREFIX` with the default `Config`.
+pub fn handle(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    handle_with(Config {}, req)
+}
+
+/// Answers a request under `PREFIX` with `cfg`. Database and entropy failures answer a generic
+/// 500 page; nothing about the failure reaches the client.
+pub fn handle_with(cfg: Config, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try {
+        dispatch(cfg, req)?
+    } catch {
+        NoEntropy { .. } => message_page(500, "Server error", "The random number source is unavailable."),
+        HashFailure { .. } => message_page(500, "Server error", "The password could not be processed."),
+        sql.Error.Busy | sql.Error.Timeout => message_page(503, "Busy", "The database is busy. Please try again in a moment."),
+        e => message_page(500, "Server error", "The database could not complete the request (${std.text.show(e)})."),
+    }
+}
+
+/// The route for an admin request path (`PREFIX` included).
+pub fn route_of(path: str) -> Route {
+    if !path.starts_with(PREFIX) { return .Unknown }
+    let rest: str = path[PREFIX.len()..].clone()
+    if !rest.is_empty() && !rest.starts_with("/") { return .Unknown }
+    let segments: Vec<str> = []
+    for part in rest.split("/") {
+        if !part.is_empty() { segments.push(part.clone()) }
+    }
+    let n: u64 = segments.len()
+    if n == 0 { return .Dashboard }
+    let head: str = segments[0].clone()
+    if n == 1 {
+        return match head {
+            "login" => .Login,
+            "logout" => .Logout,
+            "posts" => .PostList { kind: "post" },
+            "pages" => .PostList { kind: "page" },
+            "categories" => .TermList { taxonomy: "category" },
+            "tags" => .TermList { taxonomy: "post_tag" },
+            "users" => .UserList,
+            "settings" => .Settings,
+            "media" => .Media,
+            _ => .Unknown,
+        }
+    }
+    if n == 2 && segments[1] == "new" {
+        if head == "posts" { return .PostNew { kind: "post" } }
+        if head == "pages" { return .PostNew { kind: "page" } }
+        if head == "users" { return .UserNew }
+        return .Unknown
+    }
+    let .Some(id) = parse_id(segments[1]) else { return .Unknown }
+    if n == 2 {
+        return match head {
+            "edit" => .PostEdit { id },
+            "terms" => .TermEdit { id },
+            "users" => .UserEdit { id },
+            _ => .Unknown,
+        }
+    }
+    if n == 3 {
+        let action: str = segments[2].clone()
+        if head == "edit" && action == "trash" { return .PostTrash { id } }
+        if head == "edit" && action == "restore" { return .PostRestore { id } }
+        if head == "edit" && action == "delete" { return .PostDelete { id } }
+        if head == "terms" && action == "delete" { return .TermDelete { id } }
+        if head == "users" && action == "password" { return .UserPassword { id } }
+    }
+    .Unknown
+}
+
+priv fn dispatch(cfg: Config, req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, NoEntropy, HashFailure }
+{
+    let method: http.Method = req.method()
+    let is_post: bool = method is .Post
+    if !is_post && !(method is .Get | .Head) {
+        return with_security_headers(http.Response.wrong_method("GET, HEAD, POST"))
+    }
+    let path: str = request_path(req)
+    let route: Route = route_of(path)
+    if route is .Unknown { return not_found() }
+    if route is .Login {
+        return if is_post { login_submit(cfg, req)? } else { login_form(cfg, req, "", 200)? }
+    }
+    let .Some(auth) = current_auth(req)? else {
+        if is_post { return forbidden() }
+        let target: str = admin_url("/login?next=")
+        target.push(url_encode(path))
+        return redirect(target)
+    }
+    if is_post {
+        let fields: Fields = form_fields(req)
+        if !csrf_matches(auth.token, fields.get(CSRF_FIELD)) { return forbidden() }
+        return post_route(cfg, req, auth, route, fields)?
+    }
+    get_route(cfg, req, auth, route)?
+}
+
+priv fn get_route(cfg: Config, req: http.Request, auth: Auth, route: Route) -> http.Response
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    let q: Fields = query_fields(req)
+    match route {
+        .Dashboard => dashboard(auth)?,
+        .Logout => logout_confirm(auth),
+        .PostList { kind } => post_list(cfg, auth, kind, q)?,
+        .PostNew { kind } => post_new_form(auth, kind)?,
+        .PostEdit { id } => post_edit_form(auth, id, flash_text(q.get("msg")))?,
+        .TermList { taxonomy } => term_list(auth, taxonomy, flash_text(q.get("msg")))?,
+        .TermEdit { id } => term_edit_form(auth, id, flash_text(q.get("msg")))?,
+        .UserList => user_list(auth, flash_text(q.get("msg")))?,
+        .UserNew => user_new_form(auth),
+        .UserEdit { id } => user_edit_form(auth, id, flash_text(q.get("msg")))?,
+        .Settings => settings_form(auth, flash_text(q.get("msg")))?,
+        .Media => media_list(cfg, auth, q)?,
+        _ => with_security_headers(http.Response.wrong_method("POST")),
+    }
+}
+
+priv fn post_route(cfg: Config, req: http.Request, auth: Auth, route: Route, f: Fields) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error }
+{
+    match route {
+        .Logout => logout_submit(cfg, req, auth)?,
+        .PostNew { kind } => post_save(auth, kind, 0, f)?,
+        .PostEdit { id } => post_save(auth, "", id, f)?,
+        .PostTrash { id } => post_trash(auth, id)?,
+        .PostRestore { id } => post_restore(auth, id)?,
+        .PostDelete { id } => post_delete(auth, id)?,
+        .TermList { taxonomy } => term_create(auth, taxonomy, f)?,
+        .TermEdit { id } => term_update(auth, id, f)?,
+        .TermDelete { id } => term_delete(auth, id)?,
+        .UserNew => user_create(cfg, auth, f)?,
+        .UserEdit { id } => user_update(auth, id, f)?,
+        .UserPassword { id } => user_password(cfg, auth, id, f)?,
+        .Settings => settings_save(auth, f)?,
+        _ => with_security_headers(http.Response.wrong_method("GET, HEAD")),
+    }
+}

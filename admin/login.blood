@@ -1,0 +1,139 @@
+/// Login and logout screens.
+namespace bloodpress.admin
+
+priv const LOGIN_CSRF_FIELD: str = "_login_csrf"
+priv const BAD_CREDENTIALS: str = "Unknown username or incorrect password."
+priv const MAX_NEXT_BYTES: u64 = 512
+
+/// The login form, with a fresh double-submit token in `bp_login_csrf`. Signed-in users go
+/// straight to the dashboard.
+pub fn login_form(cfg: Config, req: http.Request, error: str, status: u16) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, NoEntropy }
+{
+    if error.is_empty() {
+        if current_auth(req)? is .Some(_) { return redirect(admin_url("/")) }
+    }
+    let q: Fields = query_fields(req)
+    let next: str = if req.method() is .Post { form_fields(req).get("next") } else { q.get("next") }
+    let token: str = new_token()?
+    let b: http.HtmlBuf = bare_page_start("Log in")
+    if error.is_empty() {
+        notice_into(mut b, flash_text(q.get("msg")), false)
+    } else {
+        notice_into(mut b, error, true)
+    }
+    b.raw(r#"<form method="post" class="card""#)
+    let _ = b.attr_url("action", admin_url("/login"))
+    b.raw(">")
+    hidden_into(mut b, LOGIN_CSRF_FIELD, token)
+    hidden_into(mut b, "next", safe_next(next))
+    b.raw(r#"<label for="f-log">Username or email</label><input type="text" id="f-log" name="log" autocomplete="username" required autofocus>"#)
+    b.raw(r#"<label for="f-pwd">Password</label><input type="password" id="f-pwd" name="pwd" autocomplete="current-password" required>"#)
+    b.raw(r#"<p><button type="submit">Log in</button></p></form>"#)
+    let secure: bool = cookie_secure(req, cfg)
+    page_finish(move b, if status == 0 { 200 } else { status })
+        .with_added_header("Set-Cookie", admin_cookie(LOGIN_CSRF_COOKIE, token, secure, 3600))
+}
+
+/// Checks the login form: double-submit token, throttle, credentials, role; on success rehashes
+/// legacy hashes, starts a session and redirects.
+pub fn login_submit(cfg: Config, req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, NoEntropy, HashFailure }
+{
+    let f: Fields = form_fields(req)
+    let cookie_token: str = request_cookie(req, LOGIN_CSRF_COOKIE) ?? ""
+    let submitted_token: str = f.get(LOGIN_CSRF_FIELD)
+    let a: [u8] = cookie_token
+    let b: [u8] = submitted_token
+    if !is_token_shape(cookie_token) || !std.crypto.ct_eq(a, b) {
+        return login_form(cfg, req, "The login form expired. Please try again.", 403)?
+    }
+    let login: str = clip(f.trimmed("log"), 200)
+    let password: str = f.get("pwd")
+    if login.is_empty() || password.is_empty() {
+        return login_form(cfg, req, "Enter your username and password.", 422)?
+    }
+    let address: str = client_address(req, cfg)
+    if login_locked(login, address, cfg)? {
+        return login_form(cfg, req, "Too many failed login attempts. Please wait 15 minutes and try again.", 429)?
+    }
+    let .Some(user) = find_login_user(login)? else {
+        let _equalise_timing: Result<str, HashFailure> = try hash_password_with_salt(password, b"bloodpress-dummy", cfg.hash)
+        record_login_failure(login, address, cfg)?
+        return login_form(cfg, req, BAD_CREDENTIALS, 401)?
+    }
+    let verdict: Verdict = verify_password(password, user.password_hash, cfg.hash)
+    let rehash: bool = match verdict {
+        .Match { rehash } => rehash,
+        .Mismatch => {
+            record_login_failure(login, address, cfg)?
+            return login_form(cfg, req, BAD_CREDENTIALS, 401)?
+        },
+        .Unsupported => {
+            record_login_failure(login, address, cfg)?
+            return login_form(cfg, req, "This account's password is stored in a format bloodpress cannot verify. Ask an administrator to reset it with the command-line set-password tool.", 401)?
+        },
+    }
+    clear_login_failures(login, address, cfg)?
+    if !can(role_of(user), .AccessAdmin) {
+        return login_form(cfg, req, "Your account has no access to the admin area.", 403)?
+    }
+    if rehash {
+        let fresh: str = hash_password(password, cfg.hash)?
+        bloodpress.core.save_user(bloodpress.core.User { password_hash: fresh, ..user.clone() })?
+    }
+    let token: str = start_session(user.id, cfg)?
+    let secure: bool = cookie_secure(req, cfg)
+    let max_age: u64 = (cfg.session_days * 86400).to_u64()
+    redirect(safe_next(f.get("next")))
+        .with_added_header("Set-Cookie", admin_cookie(SESSION_COOKIE, token, secure, max_age))
+        .with_added_header("Set-Cookie", admin_cookie(LOGIN_CSRF_COOKIE, "", secure, 0))
+}
+
+/// A confirmation page for `GET /logout`; logging out itself is a CSRF-protected POST.
+pub fn logout_confirm(auth: Auth) -> http.Response {
+    let b: http.HtmlBuf = page_start(auth, "", "Log out")
+    b.raw("<p>End this session?</p>")
+    action_button_into(mut b, admin_url("/logout"), auth, "Log out", "")
+    page_finish(move b, 200)
+}
+
+/// Deletes the session, clears the cookie and returns to the login form.
+pub fn logout_submit(cfg: Config, req: http.Request, auth: Auth) -> http.Response needs { sql.Db } fails { sql.Error } {
+    end_session(auth.token)?
+    redirect(admin_url("/login?msg=logged_out"))
+        .with_added_header("Set-Cookie", admin_cookie(SESSION_COOKIE, "", cookie_secure(req, cfg), 0))
+}
+
+/// The user `login` names: by login, else by email when it looks like one and matches exactly one user.
+pub fn find_login_user(login: str) -> Option<bloodpress.core.User> needs { sql.Db } fails { sql.Error } {
+    if bloodpress.core.user_by_login(login)? is .Some(u) { return .Some(u) }
+    if find_text(login, "@") is .None { return .None }
+    let rows: Vec<IdRow> = sql"SELECT id FROM users WHERE lower(email) = lower($login) LIMIT 2".query_as<IdRow>()?
+    if rows.len() != 1 { return .None }
+    bloodpress.core.user(rows[0].id)?
+}
+
+/// One `id` column.
+@derive(sql.Row, Copy)
+pub struct IdRow {
+    pub id: i64
+}
+
+/// `next` when it is a plain admin path other than login/logout, else the dashboard: a login
+/// can never redirect off-site.
+pub fn safe_next(next: str) -> str {
+    let fallback: str = admin_url("/")
+    if next.is_empty() || next.len() > MAX_NEXT_BYTES { return fallback }
+    if !(next == PREFIX || next.starts_with(admin_url("/"))) { return fallback }
+    if find_text(next, "//") is .Some(_) || find_text(next, "\\") is .Some(_) { return fallback }
+    for i in 0..next.len() {
+        let c: u8 = next.byte(i)
+        if c < 0x21 || c > 0x7e { return fallback }
+    }
+    let path: str = if find_text(next, "?") is .Some(q) { next[0..q].clone() } else { next.clone() }
+    if route_of(path) is .Login | .Logout | .Unknown { return fallback }
+    next.clone()
+}

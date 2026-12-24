@@ -1,0 +1,74 @@
+namespace bloodpress.admin
+
+priv const ATHENS: Zone = Zone { standard_offset: 7200, eu_dst: true }
+
+test "datetimes format and parse round-trip" {
+    assert format_datetime(0) == "1970-01-01 00:00:00"
+    assert format_datetime(951782400) == "2000-02-29 00:00:00"
+    assert format_datetime(1798761599) == "2026-12-31 23:59:59"
+    assert parse_datetime("2026-12-31 23:59:59") == .Some(1798761599)
+    assert parse_datetime("2026-12-31T23:59") == .Some(1798761540)
+    assert parse_datetime(format_datetime(1766584800) ) == .Some(1766584800)
+}
+
+test "malformed and impossible datetimes are refused" {
+    assert parse_datetime("") is .None
+    assert parse_datetime("2026-02-29 10:00") is .None
+    assert parse_datetime("2024-02-29 10:00") is .Some(_)
+    assert parse_datetime("2026-13-01 10:00") is .None
+    assert parse_datetime("2026-12-01 24:00") is .None
+    assert parse_datetime("2026-12-01 10:60") is .None
+    assert parse_datetime("1969-12-31 23:59") is .None
+    assert parse_datetime("2026-12-01X10:00") is .None
+    assert parse_datetime("+026-12-01 10:00") is .None
+    assert parse_datetime("2026-12-01 10:00:5x") is .None
+    assert parse_datetime("2026-1-01 10:00:00") is .None
+}
+
+test "EU summer time boundaries for 2026" {
+    // DST starts 2026-03-29 01:00 UTC and ends 2026-10-25 01:00 UTC
+    let start: i64 = parse_datetime("2026-03-29 01:00:00") ?? 0
+    let end: i64 = parse_datetime("2026-10-25 01:00:00") ?? 0
+    assert !in_eu_summer_time(start - 1)
+    assert in_eu_summer_time(start)
+    assert in_eu_summer_time(end - 1)
+    assert !in_eu_summer_time(end)
+}
+
+test "Athens local time converts to UTC across both seasons" {
+    let winter_local: i64 = parse_datetime("2026-01-15 12:00:00") ?? 0
+    assert format_datetime(local_to_utc(ATHENS, winter_local)) == "2026-01-15 10:00:00"
+    let summer_local: i64 = parse_datetime("2026-07-15 12:00:00") ?? 0
+    assert format_datetime(local_to_utc(ATHENS, summer_local)) == "2026-07-15 09:00:00"
+    let utc: i64 = parse_datetime("2026-07-15 09:00:00") ?? 0
+    assert format_datetime(utc_to_local(ATHENS, utc)) == "2026-07-15 12:00:00"
+}
+
+test "repeated and skipped local hours resolve deterministically" {
+    // 03:30 on 2026-10-25 happens twice in Athens; the summer instant wins
+    let repeated: i64 = parse_datetime("2026-10-25 03:30:00") ?? 0
+    assert format_datetime(local_to_utc(ATHENS, repeated)) == "2026-10-25 00:30:00"
+    // 03:30 on 2026-03-29 never happens in Athens; it reads as one hour later
+    let skipped: i64 = parse_datetime("2026-03-29 03:30:00") ?? 0
+    let utc: i64 = local_to_utc(ATHENS, skipped)
+    assert format_datetime(utc) == "2026-03-29 01:30:00"
+    assert format_datetime(utc_to_local(ATHENS, utc)) == "2026-03-29 04:30:00"
+}
+
+test "zones come from timezone_string, UTC offsets or gmt_offset" {
+    assert zone_from_options("Europe/Athens", "") == ATHENS
+    assert zone_from_options("Europe/Paris", "") == Zone { standard_offset: 3600, eu_dst: true }
+    assert zone_from_options("", "2") == Zone { standard_offset: 7200 }
+    assert zone_from_options("", "-3.5") == Zone { standard_offset: -12600 }
+    assert zone_from_options("UTC+5:30", "") == Zone { standard_offset: 19800 }
+    assert zone_from_options("UTC", "") == Zone {}
+    assert zone_from_options("America/New_York", "-5") == Zone { standard_offset: -18000, exact: false }
+    assert zone_from_options("Mars/Base", "garbage") == Zone { standard_offset: 0, exact: false }
+    assert zone_from_options("", "99") == Zone {}
+}
+
+test "datetime-local values are derived from stored times" {
+    assert datetime_input_value("2026-12-24 18:05:00") == "2026-12-24T18:05"
+    assert datetime_input_value("") == ""
+    assert datetime_input_value("0000-00-00 00:00:00") == ""
+}

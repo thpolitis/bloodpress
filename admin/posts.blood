@@ -1,0 +1,453 @@
+/// Posts and pages: lists with status tabs, search and paging; the editor; trash, restore and
+/// permanent deletion.
+namespace bloodpress.admin
+
+priv const MAX_TITLE_BYTES: u64 = 1000
+priv const MAX_CONTENT_BYTES: u64 = 4194304
+priv const MAX_EXCERPT_BYTES: u64 = 65536
+priv const MAX_TAGS: u64 = 50
+priv const MAX_SLUG_ATTEMPTS: i64 = 100
+priv const TRASH_STATUS_META: str = "_wp_trash_meta_status"
+priv const TRASH_TIME_META: str = "_wp_trash_meta_time"
+priv const THUMBNAIL_META: str = "_thumbnail_id"
+priv const TEMPLATE_META: str = "_wp_page_template"
+
+/// Status filters shown above a list: `(status, label)`; `any` is everything but the trash.
+priv fn status_tabs() -> Vec<(str, str)> {
+    [("any", "All"), ("publish", "Published"), ("future", "Scheduled"), ("draft", "Drafts"), ("pending", "Pending"), ("private", "Private"), ("trash", "Trash")]
+}
+
+/// Statuses an editor can pick; `future` follows from `publish` with a date ahead.
+priv fn editable_statuses() -> Vec<(str, str)> {
+    [("draft", "Draft"), ("pending", "Pending review"), ("publish", "Published"), ("private", "Private")]
+}
+
+priv fn kind_label(kind: str, plural: bool) -> str {
+    if kind == "page" { if plural { "Pages" } else { "Page" } } else { if plural { "Posts" } else { "Post" } }
+}
+
+priv fn list_path(kind: str) -> str {
+    if kind == "page" { admin_url("/pages") } else { admin_url("/posts") }
+}
+
+priv fn status_label(status: str) -> str {
+    for tab in status_tabs() {
+        if tab.0 == status { return tab.1.clone() }
+    }
+    status.clone()
+}
+
+/// The posts or pages list.
+pub fn post_list(cfg: Config, auth: Auth, kind: str, q: Fields) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if !can_create(auth.user, kind) { return forbidden() }
+    let requested: str = q.get("post_status")
+    let status: str = "any"
+    for tab in status_tabs() {
+        if tab.0 == requested { status = requested.clone() }
+    }
+    let search: str = clip(q.trimmed("s"), 200)
+    let page: i64 = parse_bounded(q.get("paged"), 1, 1000000, 1)
+    let page_size: i64 = if cfg.page_size > 0 { cfg.page_size } else { 20 }
+    let own_only: Option<i64> = if can(role_of(auth.user), .EditOthersPosts) { .None } else { .Some(auth.user.id) }
+    let base_query: bloodpress.core.PostQuery = bloodpress.core.PostQuery {
+        kind: kind.clone(),
+        status: status.clone(),
+        author_id: own_only,
+        search: if search.is_empty() { .None } else { .Some(search.clone()) },
+        limit: page_size,
+        offset: (page - 1) * page_size,
+    }
+    let total: i64 = bloodpress.core.count_posts(base_query)?
+    let rows: Vec<bloodpress.core.Post> = bloodpress.core.posts(base_query)?
+    let total_pages: i64 = if total == 0 { 1 } else { (total + page_size - 1) / page_size }
+    let b: http.HtmlBuf = page_start(auth, if kind == "page" { "/pages" } else { "/posts" }, kind_label(kind, true))
+    b.raw("<p>")
+    link_into(mut b, if kind == "page" { admin_url("/pages/new") } else { admin_url("/posts/new") }, "Add new")
+    b.raw("</p>")
+    notice_into(mut b, flash_text(q.get("msg")), false)
+    b.raw(r#"<p class="tabs">"#)
+    for tab in status_tabs() {
+        let counted: i64 = bloodpress.core.count_posts(bloodpress.core.PostQuery { kind: kind.clone(), status: tab.0.clone(), author_id: own_only, limit: 0 })?
+        b.raw("<a")
+        let _ = b.attr_url("href", "${list_path(kind)}?post_status=${tab.0}")
+        if tab.0 == status { b.raw(r#" class="on""#) }
+        b.raw(">")
+        b.text(tab.1)
+        b.raw(" (")
+        b.i64(counted)
+        b.raw(")</a>")
+    }
+    b.raw(r#"</p><form method="get" class="card""#)
+    let _ = b.attr_url("action", list_path(kind))
+    b.raw(">")
+    hidden_into(mut b, "post_status", status)
+    b.raw(r#"<label for="f-s">Search</label><input type="text" id="f-s" name="s""#)
+    let _ = b.attr("value", search)
+    b.raw(r#"> <p><button type="submit" class="secondary">Search</button></p></form>"#)
+    if rows.is_empty() {
+        b.raw(r#"<p class="muted">Nothing found.</p>"#)
+    } else {
+        b.raw("<table><tr><th>Title</th><th>Author</th><th>Status</th><th>Date</th><th>Actions</th></tr>")
+        for p in rows {
+            post_row_into(mut b, auth, p)?
+        }
+        b.raw("</table>")
+    }
+    let query: str = "post_status=${url_encode(status)}"
+    if !search.is_empty() { query.push("&s=${url_encode(search)}") }
+    pager_into(mut b, list_path(kind), query, page, total_pages)
+    page_finish(move b, 200)
+}
+
+priv fn post_row_into(mut b: http.HtmlBuf, auth: Auth, p: bloodpress.core.Post) needs { sql.Db } fails { sql.Error } {
+    b.raw("<tr><td>")
+    let title: str = if p.title.is_empty() { "(no title)" } else { p.title.clone() }
+    if can_edit_post(auth.user, p) { link_into(mut b, admin_url("/edit/${p.id}"), title) } else { b.text(title) }
+    b.raw(r#"<br><span class="muted">/"#)
+    b.text(p.slug)
+    b.raw("</span></td><td>")
+    let author: str = if bloodpress.core.user(p.author_id)? is .Some(u) { if u.display_name.is_empty() { u.login.clone() } else { u.display_name.clone() } } else { "—" }
+    b.text(author)
+    b.raw("</td><td>")
+    b.text(status_label(p.status))
+    b.raw("</td><td>")
+    b.text(p.published_local)
+    b.raw("</td><td>")
+    if can_edit_post(auth.user, p) {
+        if p.status == "trash" {
+            action_button_into(mut b, admin_url("/edit/${p.id}/restore"), auth, "Restore", "secondary")
+            b.raw(" ")
+            action_button_into(mut b, admin_url("/edit/${p.id}/delete"), auth, "Delete permanently", "danger")
+        } else {
+            action_button_into(mut b, admin_url("/edit/${p.id}/trash"), auth, "Trash", "secondary")
+        }
+    }
+    b.raw("</td></tr>")
+}
+
+/// What the editor shows: the post plus the form-only values.
+priv struct PostDraft {
+    priv post: bloodpress.core.Post
+    priv date_input: str
+    priv category_ids: Vec<i64>
+    priv tags: str
+    priv thumbnail: str
+    priv template: str
+}
+
+/// The empty editor for a new post or page.
+pub fn post_new_form(auth: Auth, kind: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if !can_create(auth.user, kind) { return forbidden() }
+    let draft: PostDraft = PostDraft {
+        post: bloodpress.core.Post { kind: kind.clone(), author_id: auth.user.id },
+        date_input: "",
+        category_ids: [],
+        tags: "",
+        thumbnail: "",
+        template: "",
+    }
+    post_editor(auth, draft, [], "", 200)?
+}
+
+/// The editor for an existing post or page.
+pub fn post_edit_form(auth: Auth, id: i64, notice: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(post) = bloodpress.core.post(id)? else { return not_found() }
+    if !can_edit_post(auth.user, post) { return forbidden() }
+    let category_ids: Vec<i64> = []
+    for t in bloodpress.core.post_terms(id, "category")? { category_ids.push(t.id) }
+    let tag_names: Vec<str> = []
+    for t in bloodpress.core.post_terms(id, "post_tag")? { tag_names.push(t.name.clone()) }
+    let draft: PostDraft = PostDraft {
+        date_input: datetime_input_value(post.published_local),
+        category_ids,
+        tags: std.text.join(tag_names, ", "),
+        thumbnail: bloodpress.core.post_meta(id, THUMBNAIL_META)? ?? "",
+        template: bloodpress.core.post_meta(id, TEMPLATE_META)? ?? "",
+        post,
+    }
+    post_editor(auth, draft, [], notice, 200)?
+}
+
+priv fn post_editor(auth: Auth, draft: PostDraft, errors: Vec<str>, notice: str, status: u16) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let p: bloodpress.core.Post = draft.post.clone()
+    let is_new: bool = p.id == 0
+    let title: str = if is_new { "Add ${kind_label(p.kind, false)}" } else { "Edit ${kind_label(p.kind, false)}" }
+    let b: http.HtmlBuf = page_start(auth, if p.kind == "page" { "/pages" } else { "/posts" }, title)
+    notice_into(mut b, notice, false)
+    errors_into(mut b, errors)
+    if p.status == "trash" { notice_into(mut b, "This entry is in the trash. Saving keeps it there; restore it from the list.", true) }
+    if p.status == "future" { notice_into(mut b, "Scheduled: it goes live at the publish date below.", false) }
+    let action: str = if is_new { if p.kind == "page" { admin_url("/pages/new") } else { admin_url("/posts/new") } } else { admin_url("/edit/${p.id}") }
+    form_open(mut b, action, auth, "")
+    b.raw(r#"<div class="grid"><div><div class="card">"#)
+    input_into(mut b, Field { label: "Title", name: "post_title", kind: "text", value: p.title.clone() })
+    input_into(mut b, Field { label: "Slug (leave empty to derive it from the title)", name: "post_name", kind: "text", value: p.slug.clone() })
+    textarea_into(mut b, Field { label: "Content (HTML)", name: "content", value: p.content.clone(), class: "content" })
+    textarea_into(mut b, Field { label: "Excerpt", name: "excerpt", value: p.excerpt.clone(), class: "" })
+    b.raw(r#"</div></div><div><div class="card">"#)
+    let shown_status: str = if p.status == "future" { "publish" } else { p.status.clone() }
+    select_into(mut b, "Status", "post_status", editable_statuses(), shown_status)
+    input_into(mut b, Field { label: "Publish date (site time)", name: "post_date", kind: "datetime-local", value: draft.date_input.clone() })
+    let zone: Zone = site_zone()?
+    if !zone.exact { b.raw(r#"<p class="muted">The configured time zone is not known to bloodpress; the numeric UTC offset setting is used instead.</p>"#) }
+    input_into(mut b, Field { label: "Featured image (attachment ID)", name: "thumbnail_id", kind: "text", value: draft.thumbnail.clone() })
+    b.raw(r#"<p><button type="submit">Save</button></p></div>"#)
+    if p.kind == "post" {
+        b.raw(r#"<div class="card"><label>Categories</label><div class="checks">"#)
+        for cat in bloodpress.core.terms("category")? {
+            b.raw(r#"<label><input type="checkbox" name="post_category""#)
+            let _ = b.attr("value", "${cat.id}")
+            if draft.category_ids.contains(cat.id) { b.raw(" checked") }
+            b.raw("> ")
+            b.text(cat.name)
+            b.raw("</label>")
+        }
+        b.raw("</div>")
+        input_into(mut b, Field { label: "Tags (comma separated)", name: "tags_input", kind: "text", value: draft.tags.clone() })
+        b.raw("</div>")
+    } else {
+        b.raw(r#"<div class="card">"#)
+        let parents: Vec<(str, str)> = [("0", "(no parent)")]
+        for page in bloodpress.core.posts(bloodpress.core.PostQuery { kind: "page", status: bloodpress.core.ANY_STATUS, limit: 1000 })? {
+            if page.id != p.id { parents.push(("${page.id}", if page.title.is_empty() { "#${page.id}" } else { page.title.clone() })) }
+        }
+        select_into(mut b, "Parent page", "parent_id", parents, "${p.parent_id}")
+        input_into(mut b, Field { label: "Template (e.g. page-templates/full-width.php)", name: "page_template", kind: "text", value: draft.template.clone() })
+        input_into(mut b, Field { label: "Order", name: "menu_order", kind: "number", value: "${p.menu_order}" })
+        b.raw("</div>")
+    }
+    b.raw("</div></div></form>")
+    if !is_new && p.status != "trash" {
+        b.raw("<p>")
+        action_button_into(mut b, admin_url("/edit/${p.id}/trash"), auth, "Move to trash", "danger")
+        b.raw("</p>")
+    }
+    page_finish(move b, status)
+}
+
+/// The site zone from the `timezone_string` and `gmt_offset` options.
+pub fn site_zone() -> Zone needs { sql.Db } fails { sql.Error } {
+    zone_from_options(bloodpress.core.option("timezone_string")? ?? "", bloodpress.core.option("gmt_offset")? ?? "")
+}
+
+/// Validates and stores the editor form; `id` 0 creates an entry of `new_kind`.
+pub fn post_save(auth: Auth, new_kind: str, id: i64, f: Fields) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let base: bloodpress.core.Post = if id == 0 {
+        if !can_create(auth.user, new_kind) { return forbidden() }
+        bloodpress.core.Post { kind: new_kind.clone(), author_id: auth.user.id }
+    } else {
+        let .Some(existing) = bloodpress.core.post(id)? else { return not_found() }
+        if !can_edit_post(auth.user, existing) { return forbidden() }
+        existing
+    }
+    let errors: Vec<str> = []
+    let now: i64 = now_epoch()
+    let zone: Zone = site_zone()?
+    let title: str = clip(f.trimmed("post_title"), MAX_TITLE_BYTES)
+    let content: str = clip(f.get("content"), MAX_CONTENT_BYTES)
+    let excerpt: str = clip(f.get("excerpt"), MAX_EXCERPT_BYTES)
+    let status: str = f.get("post_status")
+    let known_status: bool = false
+    for s in editable_statuses() {
+        if s.0 == status { known_status = true }
+    }
+    if !known_status {
+        errors.push("Choose a valid status.")
+        status = "draft"
+    } else if !can_set_status(auth.user, status) {
+        errors.push("You are not allowed to use that status.")
+    }
+    if base.status == "trash" { status = "trash" }
+    let date_input: str = f.trimmed("post_date")
+    let published_utc: i64 = now
+    if !date_input.is_empty() {
+        if parse_datetime(date_input) is .Some(local) {
+            published_utc = local_to_utc(zone, local)
+        } else {
+            errors.push("The publish date is not a valid date and time.")
+        }
+    } else if parse_datetime(base.published_at) is .Some(kept) {
+        published_utc = kept
+    }
+    if status == "publish" && published_utc > now { status = "future" }
+    let slug_source: str = f.trimmed("post_name")
+    let slug: str = slugify(if slug_source.is_empty() { title.clone() } else { slug_source.clone() })
+    if slug.is_empty() { slug = base.kind.clone() }
+    let thumbnail: str = f.trimmed("thumbnail_id")
+    let thumbnail_id: i64 = 0
+    if !thumbnail.is_empty() {
+        let attachment_ok: bool = if parse_id(thumbnail) is .Some(tid) {
+            thumbnail_id = tid
+            bloodpress.core.post(tid)? is .Some(att) && att.kind == "attachment"
+        } else { false }
+        if !attachment_ok { errors.push("The featured image must be the ID of a media attachment.") }
+    }
+    let category_ids: Vec<i64> = []
+    let tags: str = clip(f.get("tags_input"), 4000)
+    let parent_id: i64 = 0
+    let menu_order: i64 = base.menu_order
+    let template: str = clip(f.trimmed("page_template"), 200)
+    if base.kind == "post" {
+        let valid: Vec<bloodpress.core.Term> = bloodpress.core.terms("category")?
+        for raw in f.all("post_category") {
+            let .Some(cid) = parse_id(raw) else { continue }
+            for t in valid {
+                if t.id == cid && !category_ids.contains(cid) { category_ids.push(cid) }
+            }
+        }
+    } else {
+        let parent_text: str = f.trimmed("parent_id")
+        if !parent_text.is_empty() && parent_text != "0" {
+            if parse_id(parent_text) is .Some(pid) && valid_parent(pid, base.id)? {
+                parent_id = pid
+            } else {
+                errors.push("Choose a valid parent page.")
+            }
+        }
+        menu_order = parse_bounded(f.get("menu_order"), 0, 1000000, 0)
+        if !template.is_empty() && template != "default" && !is_safe_template(template) {
+            errors.push("The template name may only contain letters, digits, '-', '_', '.' and '/'.")
+        }
+    }
+    let updated: bloodpress.core.Post = bloodpress.core.Post {
+        status: status.clone(),
+        title,
+        content,
+        excerpt,
+        slug: slug.clone(),
+        parent_id,
+        menu_order,
+        published_at: format_datetime(published_utc),
+        published_local: format_datetime(utc_to_local(zone, published_utc)),
+        modified_at: format_datetime(now),
+        ..base.clone()
+    }
+    if !errors.is_empty() {
+        let draft: PostDraft = PostDraft {
+            post: updated,
+            date_input: date_input.replace(" ", "T"),
+            category_ids,
+            tags,
+            thumbnail,
+            template,
+        }
+        return post_editor(auth, draft, errors, "", 422)?
+    }
+    let unique: str = unique_slug(base.kind, slug, base.id, now)?
+    let saved_id: i64 = bloodpress.core.save_post(bloodpress.core.Post { slug: unique, ..updated })?
+    if base.kind == "post" {
+        if category_ids.is_empty() {
+            let fallback: i64 = (parse_id(bloodpress.core.option("default_category")? ?? "") ?? 0)
+            if fallback > 0 && bloodpress.core.term(fallback)? is .Some(t) && t.taxonomy == "category" { category_ids.push(fallback) }
+        }
+        bloodpress.core.set_post_terms(saved_id, "category", category_ids)?
+        bloodpress.core.set_post_terms(saved_id, "post_tag", resolve_tags(tags)?)?
+    } else if template.is_empty() || template == "default" {
+        bloodpress.core.delete_post_meta(saved_id, TEMPLATE_META)?
+    } else {
+        bloodpress.core.set_post_meta(saved_id, TEMPLATE_META, template)?
+    }
+    if thumbnail_id > 0 {
+        bloodpress.core.set_post_meta(saved_id, THUMBNAIL_META, "$thumbnail_id")?
+    } else {
+        bloodpress.core.delete_post_meta(saved_id, THUMBNAIL_META)?
+    }
+    bloodpress.core.recount_terms()?
+    redirect(admin_url("/edit/$saved_id?msg=${if id == 0 { "created" } else { "saved" }}"))
+}
+
+/// `slug`, or `slug-2`, `slug-3`, ... until no other non-trashed entry of `kind` uses it.
+pub fn unique_slug(kind: str, slug: str, self_id: i64, now: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let candidate: str = slug.clone()
+    for n in 2..(MAX_SLUG_ATTEMPTS + 2) {
+        let taken: i64 = sql"SELECT count(*) FROM posts WHERE kind = $kind AND slug = $candidate AND id <> $self_id AND status <> 'trash'".scalar<i64>()?
+        if taken == 0 { return candidate }
+        candidate = "$slug-$n"
+    }
+    "$slug-$now"
+}
+
+/// Tag ids for the comma-separated `names`, creating tags that do not exist yet.
+priv fn resolve_tags(names: str) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<i64> = []
+    for raw in names.split(",") {
+        if ids.len() >= MAX_TAGS { break }
+        let name: str = clip(raw.trim(), 200)
+        if name.is_empty() { continue }
+        let slug: str = slugify(name)
+        if slug.is_empty() { continue }
+        let id: i64 = if bloodpress.core.term_by_slug("post_tag", slug)? is .Some(t) {
+            t.id
+        } else {
+            bloodpress.core.save_term(bloodpress.core.Term { taxonomy: "post_tag", slug: slug.clone(), name: name.clone() })?
+        }
+        if !ids.contains(id) { ids.push(id) }
+    }
+    ids
+}
+
+/// Whether page `candidate` can be the parent of page `self_id` without forming a cycle.
+priv fn valid_parent(candidate: i64, self_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if candidate == self_id { return false }
+    let .Some(page) = bloodpress.core.post(candidate)? else { return false }
+    if page.kind != "page" { return false }
+    let cursor: i64 = page.parent_id
+    for _depth in 0..32 {
+        if cursor == 0 { return true }
+        if cursor == self_id { return false }
+        let .Some(up) = bloodpress.core.post(cursor)? else { return true }
+        cursor = up.parent_id
+    }
+    false
+}
+
+priv fn is_safe_template(name: str) -> bool {
+    if name.len() > 200 || find_text(name, "..") is .Some(_) || name.starts_with("/") { return false }
+    for i in 0..name.len() {
+        let c: u8 = name.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '/'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Moves an entry to the trash, remembering its status for restore.
+pub fn post_trash(auth: Auth, id: i64) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(post) = bloodpress.core.post(id)? else { return not_found() }
+    if !can_edit_post(auth.user, post) { return forbidden() }
+    if post.status != "trash" {
+        bloodpress.core.set_post_meta(id, TRASH_STATUS_META, post.status)?
+        bloodpress.core.set_post_meta(id, TRASH_TIME_META, "${now_epoch()}")?
+        bloodpress.core.save_post(bloodpress.core.Post { status: "trash", ..post.clone() })?
+        bloodpress.core.recount_terms()?
+    }
+    redirect("${list_path(post.kind)}?post_status=trash&msg=trashed")
+}
+
+/// Takes an entry out of the trash, back to the status it had (draft when unknown).
+pub fn post_restore(auth: Auth, id: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(post) = bloodpress.core.post(id)? else { return not_found() }
+    if !can_edit_post(auth.user, post) { return forbidden() }
+    if post.status == "trash" {
+        let previous: str = bloodpress.core.post_meta(id, TRASH_STATUS_META)? ?? "draft"
+        let allowed: bool = previous == "publish" || previous == "draft" || previous == "pending" || previous == "private" || previous == "future"
+        let restored: str = if allowed && can_set_status(auth.user, previous) { previous } else { "draft" }
+        bloodpress.core.save_post(bloodpress.core.Post { status: restored, ..post.clone() })?
+        bloodpress.core.delete_post_meta(id, TRASH_STATUS_META)?
+        bloodpress.core.delete_post_meta(id, TRASH_TIME_META)?
+        bloodpress.core.recount_terms()?
+    }
+    redirect(admin_url("/edit/$id?msg=restored"))
+}
+
+/// Deletes a trashed entry with its meta and term links.
+pub fn post_delete(auth: Auth, id: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let .Some(post) = bloodpress.core.post(id)? else { return not_found() }
+    if !can_edit_post(auth.user, post) { return forbidden() }
+    if post.status != "trash" {
+        return message_page(409, "Not in the trash", "Move the entry to the trash before deleting it permanently.")
+    }
+    bloodpress.core.delete_post(id)?
+    bloodpress.core.recount_terms()?
+    redirect("${list_path(post.kind)}?post_status=trash&msg=deleted")
+}

@@ -1,0 +1,10 @@
+/// Admin area: authentication, sessions and content management screens.
+Package {
+    name: "bloodpress.admin"
+    deps: [
+        Dep { name: "bloodpress.core", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

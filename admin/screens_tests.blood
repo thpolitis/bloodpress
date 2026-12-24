@@ -1,0 +1,297 @@
+namespace bloodpress.admin
+
+test "every admin screen renders for an administrator" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        set_test_time()
+        seed_site()?
+        let page_id: i64 = bloodpress.core.save_post(bloodpress.core.Post { kind: "page", title: "About", slug: "about", status: "publish" })?
+        let cat: i64 = bloodpress.core.save_term(bloodpress.core.Term { taxonomy: "category", slug: "news", name: "News" })?
+        let cookie: str = login_as("admin", "correct horse")?
+        let paths: Vec<str> = ["/bp-admin", "/bp-admin/posts", "/bp-admin/posts?post_status=trash&s=x&paged=3", "/bp-admin/pages", "/bp-admin/posts/new", "/bp-admin/pages/new", "/bp-admin/edit/$page_id", "/bp-admin/categories", "/bp-admin/tags", "/bp-admin/terms/$cat", "/bp-admin/users", "/bp-admin/users/new", "/bp-admin/users/1", "/bp-admin/settings", "/bp-admin/media", "/bp-admin/logout"]
+        for p in paths {
+            let r: http.Response = get(p, cookie)?
+            assert r.status == 200
+            assert find_text(body_of(r), "</html>") is .Some(_)
+        }
+        assert get("/bp-admin/nope", cookie)?.status == 404
+        assert get("/bp-admin/edit/999", cookie)?.status == 404
+        assert get("/bp-admin/terms/999", cookie)?.status == 404
+        assert get("/bp-admin/users/999", cookie)?.status == 404
+        let put: http.Request = build_request("PUT", "/bp-admin/", cookie, "")?
+        assert handle_with(test_config(), put).status == 405
+        let head: http.Request = build_request("HEAD", "/bp-admin/posts", cookie, "")?
+        assert handle_with(test_config(), head).status == 200
+    }
+}
+
+test "values are HTML-escaped everywhere they are shown" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        set_test_time()
+        seed_site()?
+        let _ = bloodpress.core.save_post(bloodpress.core.Post { title: "<script>alert(1)</script>", slug: "x\"><img src=x onerror=alert(1)>", status: "draft", content: "</textarea><script>bad()</script>" })?
+        let cookie: str = login_as("admin", "correct horse")?
+        let listing: str = body_of(get("/bp-admin/posts", cookie)?)
+        assert find_text(listing, "<script>alert") is .None
+        assert find_text(listing, "&lt;script&gt;alert(1)&lt;/script&gt;") is .Some(_)
+        assert find_text(listing, "<img src=x") is .None
+        let editor: str = body_of(get("/bp-admin/edit/1", cookie)?)
+        assert find_text(editor, "</textarea><script>") is .None
+        assert find_text(editor, "&lt;/textarea&gt;&lt;script&gt;bad()") is .Some(_)
+        let search: str = body_of(get("/bp-admin/posts?s=%22%3E%3Cb%3Ex", cookie)?)
+        assert find_text(search, "\"><b>x") is .None
+        let flash: str = body_of(get("/bp-admin/settings?msg=%3Cb%3Ehi", cookie)?)
+        assert find_text(flash, "<b>hi") is .None
+    }
+}
+
+test "the editor validates input and keeps what was typed" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        set_test_time()
+        seed_site()?
+        let cookie: str = login_as("admin", "correct horse")?
+        let token: str = csrf_for("/bp-admin/posts/new", cookie)?
+        let bad: http.Response = post("/bp-admin/posts/new", cookie, "_csrf=$token&post_title=Kept+title&post_status=bogus&post_date=2026-02-30T10%3A00&thumbnail_id=abc")?
+        assert bad.status == 422
+        let html: str = body_of(bad)
+        assert find_text(html, "Choose a valid status.") is .Some(_)
+        assert find_text(html, "The publish date is not a valid date and time.") is .Some(_)
+        assert find_text(html, "The featured image must be the ID") is .Some(_)
+        assert find_text(html, "value=\"Kept title\"") is .Some(_)
+        let not_attachment: http.Response = post("/bp-admin/posts/new", cookie, "_csrf=$token&post_title=T&post_status=draft&thumbnail_id=1")?
+        assert not_attachment.status == 422
+        assert bloodpress.core.count_posts(bloodpress.core.PostQuery { status: bloodpress.core.ANY_STATUS })? == 0
+    }
+}
+
+test "slugs are unique per kind and future dates schedule" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        set_test_time()
+        seed_site()?
+        let att: i64 = bloodpress.core.save_post(bloodpress.core.Post { kind: "attachment", status: "inherit", title: "Pic", mime_type: "image/jpeg" })?
+        let cookie: str = login_as("admin", "correct horse")?
+        let token: str = csrf_for("/bp-admin/posts/new", cookie)?
+        let first: i64 = edited_id(location_of(post("/bp-admin/posts/new", cookie, "_csrf=$token&post_title=Same+Title&post_status=publish")?))
+        let second: i64 = edited_id(location_of(post("/bp-admin/posts/new", cookie, "_csrf=$token&post_title=Same+Title&post_status=publish&post_date=2027-01-10T08%3A30&thumbnail_id=$att")?))
+        assert first > 0 && second > 0
+        assert (bloodpress.core.post(first)? ?? fail std.NotFound {}).slug == "same-title"
+        let scheduled: bloodpress.core.Post = bloodpress.core.post(second)? ?? fail std.NotFound {}
+        assert scheduled.slug == "same-title-2"
+        assert scheduled.status == "future"
+        assert scheduled.published_local == "2027-01-10 08:30:00"
+        assert scheduled.published_at == "2027-01-10 06:30:00"
+        assert bloodpress.core.post_meta(second, "_thumbnail_id")? == .Some("$att")
+        let page: i64 = edited_id(location_of(post("/bp-admin/pages/new", cookie, "_csrf=$token&post_title=Same+Title&post_status=publish")?))
+        assert (bloodpress.core.post(page)? ?? fail std.NotFound {}).slug == "same-title"
+    }
+}
+
+test "pages take a parent, template and order without cycles" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        set_test_time()
+        seed_site()?
+        let cookie: str = login_as("eddie", "correct horse")?
+        let token: str = csrf_for("/bp-admin/pages/new", cookie)?
+        let parent: i64 = edited_id(location_of(post("/bp-admin/pages/new", cookie, "_csrf=$token&post_title=Parent&post_status=publish")?))
+        let child: i64 = edited_id(location_of(post("/bp-admin/pages/new", cookie, "_csrf=$token&post_title=Child&post_status=publish&parent_id=$parent&page_template=templates%2Ffull.php&menu_order=3")?))
+        let saved: bloodpress.core.Post = bloodpress.core.post(child)? ?? fail std.NotFound {}
+        assert saved.parent_id == parent && saved.menu_order == 3
+        assert bloodpress.core.post_meta(child, "_wp_page_template")? == .Some("templates/full.php")
+        let cycle: http.Response = post("/bp-admin/edit/$parent", cookie, "_csrf=$token&post_title=Parent&post_status=publish&parent_id=$child")?
+        assert cycle.status == 422
+        let traversal: http.Response = post("/bp-admin/edit/$child", cookie, "_csrf=$token&post_title=Child&post_status=publish&page_template=..%2F..%2Fetc%2Fpasswd")?
+        assert traversal.status == 422
+    }
+}
+
+test "categories and tags can be created, edited and deleted" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        set_test_time()
+        seed_site()?
+        let cookie: str = login_as("eddie", "correct horse")?
+        let token: str = csrf_for("/bp-admin/categories", cookie)?
+        assert post("/bp-admin/categories", cookie, "_csrf=$token&name=${url_encode("Υγεία")}&slug=&description=d&parent_id=0")?.status == 303
+        let health: bloodpress.core.Term = bloodpress.core.term_by_slug("category", "ygeia")? ?? fail std.NotFound {}
+        assert post("/bp-admin/categories", cookie, "_csrf=$token&name=Diet&slug=&parent_id=${health.id}")?.status == 303
+        let diet: bloodpress.core.Term = bloodpress.core.term_by_slug("category", "diet")? ?? fail std.NotFound {}
+        assert diet.parent_id == health.id
+        assert post("/bp-admin/categories", cookie, "_csrf=$token&name=Again&slug=diet")?.status == 422
+        assert post("/bp-admin/categories", cookie, "_csrf=$token&name=&slug=")?.status == 422
+        assert post("/bp-admin/terms/${health.id}", cookie, "_csrf=$token&name=Health&slug=health&parent_id=${diet.id}")?.status == 422
+        assert post("/bp-admin/terms/${health.id}", cookie, "_csrf=$token&name=Health&slug=health&parent_id=0")?.status == 303
+        assert (bloodpress.core.term(health.id)? ?? fail std.NotFound {}).slug == "health"
+        let p: i64 = bloodpress.core.save_post(bloodpress.core.Post { title: "P", slug: "p", status: "publish" })?
+        bloodpress.core.set_post_terms(p, "category", [health.id])?
+        assert post("/bp-admin/terms/${health.id}/delete", cookie, "_csrf=$token")?.status == 303
+        assert bloodpress.core.term(health.id)? is .None
+        assert bloodpress.core.post_terms(p, "category")?.is_empty()
+        assert (bloodpress.core.term(diet.id)? ?? fail std.NotFound {}).parent_id == 0
+        assert post("/bp-admin/tags", cookie, "_csrf=$token&name=Summer")?.status == 303
+        assert bloodpress.core.term_by_slug("post_tag", "summer")? is .Some(_)
+        bloodpress.core.set_option("default_category", "${diet.id}")?
+        assert post("/bp-admin/terms/${diet.id}/delete", cookie, "_csrf=$token")?.status == 409
+    }
+}
+
+test "users can be created, edited and protected from lockout" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        set_test_time()
+        seed_site()?
+        let cookie: str = login_as("admin", "correct horse")?
+        let token: str = csrf_for("/bp-admin/users/new", cookie)?
+        let mismatch: http.Response = post("/bp-admin/users/new", cookie, "_csrf=$token&user_login=newbie&email=n%40example.com&role=author&pass1=long+enough+1&pass2=long+enough+2")?
+        assert mismatch.status == 422
+        assert post("/bp-admin/users/new", cookie, "_csrf=$token&user_login=bad%20name&email=n%40example.com&role=author&pass1=long+enough&pass2=long+enough")?.status == 422
+        assert post("/bp-admin/users/new", cookie, "_csrf=$token&user_login=newbie&email=nope&role=author&pass1=long+enough&pass2=long+enough")?.status == 422
+        assert post("/bp-admin/users/new", cookie, "_csrf=$token&user_login=newbie&email=n%40example.com&role=overlord&pass1=long+enough&pass2=long+enough")?.status == 422
+        assert post("/bp-admin/users/new", cookie, "_csrf=$token&user_login=newbie&email=n%40example.com&role=author&pass1=short&pass2=short")?.status == 422
+        assert post("/bp-admin/users/new", cookie, "_csrf=$token&user_login=admin&email=n%40example.com&role=author&pass1=long+enough&pass2=long+enough")?.status == 422
+        let made: http.Response = post("/bp-admin/users/new", cookie, "_csrf=$token&user_login=newbie&email=n%40example.com&display_name=New&role=author&pass1=long+enough&pass2=long+enough")?
+        assert made.status == 303
+        let newbie: bloodpress.core.User = bloodpress.core.user_by_login("newbie")? ?? fail std.NotFound {}
+        assert newbie.role == "author" && newbie.slug == "newbie" && hash_kind(newbie.password_hash) == .Argon2id
+        assert post("/bp-admin/users/${newbie.id}", cookie, "_csrf=$token&display_name=Promoted&email=n%40example.com&role=editor")?.status == 303
+        assert (bloodpress.core.user(newbie.id)? ?? fail std.NotFound {}).role == "editor"
+        assert post("/bp-admin/users/${newbie.id}/password", cookie, "_csrf=$token&pass1=another+secret&pass2=another+secret")?.status == 303
+        assert !login_as("newbie", "another secret")?.is_empty()
+        let admin: bloodpress.core.User = bloodpress.core.user_by_login("admin")? ?? fail std.NotFound {}
+        // the form omits the role for oneself, and a forged one is ignored
+        assert post("/bp-admin/users/${admin.id}", cookie, "_csrf=$token&display_name=Me&email=&role=subscriber")?.status == 303
+        assert (bloodpress.core.user(admin.id)? ?? fail std.NotFound {}).role == "administrator"
+    }
+}
+
+test "administrators keep their own role and other users edit only themselves" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        set_test_time()
+        seed_site()?
+        let _ = insert_user(NewUser { login: "second", email: "s@example.com", display_name: "Second", password: "correct horse", role: "administrator" }, TEST_HASH)?
+        let cookie: str = login_as("second", "correct horse")?
+        let token: str = csrf_for("/bp-admin/users", cookie)?
+        let admin: bloodpress.core.User = bloodpress.core.user_by_login("admin")? ?? fail std.NotFound {}
+        let me: bloodpress.core.User = bloodpress.core.user_by_login("second")? ?? fail std.NotFound {}
+        assert post("/bp-admin/users/${admin.id}", cookie, "_csrf=$token&display_name=A&email=&role=editor")?.status == 303
+        assert (bloodpress.core.user(admin.id)? ?? fail std.NotFound {}).role == "editor"
+        assert administrator_count()? == 1
+        // the sole administrator cannot demote themselves, even with a forged field
+        assert post("/bp-admin/users/${me.id}", cookie, "_csrf=$token&display_name=S&email=&role=editor")?.status == 303
+        assert (bloodpress.core.user(me.id)? ?? fail std.NotFound {}).role == "administrator"
+        // the demoted administrator's sessions keep working only with editor rights
+        let editor_cookie: str = login_as("eddie", "correct horse")?
+        let editor_token: str = csrf_for("/bp-admin/posts", editor_cookie)?
+        let eddie: bloodpress.core.User = bloodpress.core.user_by_login("eddie")? ?? fail std.NotFound {}
+        assert get("/bp-admin/users/${eddie.id}", editor_cookie)?.status == 200
+        assert get("/bp-admin/users/${me.id}", editor_cookie)?.status == 403
+        assert post("/bp-admin/users/${me.id}/password", editor_cookie, "_csrf=$editor_token&pass1=hijacked+pw&pass2=hijacked+pw")?.status == 403
+        assert post("/bp-admin/users/${eddie.id}/password", editor_cookie, "_csrf=$editor_token&current_pass=wrong&pass1=a+new+password&pass2=a+new+password")?.status == 422
+        assert post("/bp-admin/users/${eddie.id}", editor_cookie, "_csrf=$editor_token&display_name=Ed&email=&role=administrator")?.status == 303
+        assert (bloodpress.core.user(eddie.id)? ?? fail std.NotFound {}).role == "editor"
+        assert post("/bp-admin/users/${eddie.id}/password", editor_cookie, "_csrf=$editor_token&current_pass=correct+horse&pass1=a+new+password&pass2=a+new+password")?.status == 303
+        // changing one's own password signs out every session, this one included
+        assert get("/bp-admin/", editor_cookie)?.status == 303
+        assert !login_as("eddie", "a new password")?.is_empty()
+    }
+}
+
+test "settings are validated before they are stored" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        set_test_time()
+        seed_site()?
+        let front: i64 = bloodpress.core.save_post(bloodpress.core.Post { kind: "page", title: "Home", slug: "home", status: "publish" })?
+        let draft: i64 = bloodpress.core.save_post(bloodpress.core.Post { kind: "page", title: "Draft", slug: "draft", status: "draft" })?
+        let cookie: str = login_as("admin", "correct horse")?
+        let token: str = csrf_for("/bp-admin/settings", cookie)?
+        let ok: str = "_csrf=$token&blogname=Aurora&blogdescription=Tag&posts_per_page=12&permalink_structure=%2F%25category%25%2F%25postname%25%2F&show_on_front=page&page_on_front=$front"
+        assert post("/bp-admin/settings", cookie, ok)?.status == 303
+        assert bloodpress.core.option("blogname")? == .Some("Aurora")
+        assert bloodpress.core.option("posts_per_page")? == .Some("12")
+        assert bloodpress.core.option("permalink_structure")? == .Some("/%category%/%postname%/")
+        assert bloodpress.core.option("page_on_front")? == .Some("$front")
+        let bad: str = "_csrf=$token&blogname=X&posts_per_page=0&permalink_structure=%2F%25evil%25%2F&show_on_front=page&page_on_front=$draft"
+        let refused: http.Response = post("/bp-admin/settings", cookie, bad)?
+        assert refused.status == 422
+        assert bloodpress.core.option("blogname")? == .Some("Aurora")
+    }
+}
+
+test "permalink structures and upload paths are checked" {
+    assert permalink_problem("/%postname%/") is .None
+    assert permalink_problem("/%year%/%monthnum%/%postname%.html") is .None
+    assert permalink_problem("/archives/%post_id%") is .None
+    assert permalink_problem("%postname%") is .Some(_)
+    assert permalink_problem("/%year%/") is .Some(_)
+    assert permalink_problem("/%postname%/<script>") is .Some(_)
+    assert permalink_problem("//%postname%") is .Some(_)
+    assert is_safe_upload_path("2024/05/photo.jpg")
+    assert !is_safe_upload_path("../secret.jpg")
+    assert !is_safe_upload_path("2024/../../x.jpg")
+    assert !is_safe_upload_path("/etc/passwd")
+    assert !is_safe_upload_path("javascript:alert(1)")
+    assert !is_safe_upload_path("")
+    assert upload_url("/app/uploads", "2024/05/my photo.jpg") == "/app/uploads/2024/05/my%20photo.jpg"
+}
+
+test "the media library lists attachments with safe thumbnails" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        set_test_time()
+        seed_site()?
+        let good: i64 = bloodpress.core.save_post(bloodpress.core.Post { kind: "attachment", status: "inherit", title: "Beach", mime_type: "image/jpeg", published_at: "2026-01-01 00:00:00" })?
+        bloodpress.core.set_post_meta(good, "_wp_attached_file", "2026/01/beach.jpg")?
+        let evil: i64 = bloodpress.core.save_post(bloodpress.core.Post { kind: "attachment", status: "inherit", title: "Evil", mime_type: "image/png", published_at: "2026-01-02 00:00:00" })?
+        bloodpress.core.set_post_meta(evil, "_wp_attached_file", "javascript:alert(1)")?
+        let cookie: str = login_as("autumn", "correct horse")?
+        let html: str = body_of(get("/bp-admin/media", cookie)?)
+        assert find_text(html, "src=\"/wp-content/uploads/2026/01/beach.jpg\"") is .Some(_)
+        assert find_text(html, "javascript:") is .None
+        assert find_text(html, "Evil") is .Some(_)
+    }
+}
+
+test "CLI helpers validate and hash" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        set_test_time()
+        let _ = bloodpress.core.migrate()?
+        let bad_role: bool = try { let _ = insert_user(NewUser { login: "root", email: "", display_name: "", password: "long enough", role: "god" }, TEST_HASH)?; false } catch { UserError { .. } => true, e => fail e }
+        assert bad_role
+        let weak: bool = try { let _ = insert_user(NewUser { login: "root", email: "", display_name: "", password: "short", role: "administrator" }, TEST_HASH)?; false } catch { UserError { .. } => true, e => fail e }
+        assert weak
+        let id: i64 = insert_user(NewUser { login: "root", email: "", display_name: "", password: "long enough", role: "administrator" }, TEST_HASH)?
+        assert id > 0
+        let dup: bool = try { let _ = insert_user(NewUser { login: "root", email: "", display_name: "", password: "long enough", role: "administrator" }, TEST_HASH)?; false } catch { UserError { .. } => true, e => fail e }
+        assert dup
+        set_password_with("root", "changed password", TEST_HASH)?
+        let root: bloodpress.core.User = bloodpress.core.user(id)? ?? fail std.NotFound {}
+        assert verify_password("changed password", root.password_hash, TEST_HASH) == .Match { rehash: false }
+        let missing: bool = try { set_password_with("ghost", "changed password", TEST_HASH)?; false } catch { UserError { .. } => true, e => fail e }
+        assert missing
+    }
+}
+
+test "login and email validation" {
+    assert login_problem("admin") is .None
+    assert login_problem("a.b-c_d@e") is .None
+    assert login_problem("ab") is .Some(_)
+    assert login_problem("has space") is .Some(_)
+    assert login_problem("<script>") is .Some(_)
+    assert email_problem("") is .None
+    assert email_problem("a@b.gr") is .None
+    assert email_problem("a@b") is .Some(_)
+    assert email_problem("@b.gr") is .Some(_)
+    assert email_problem("a@@b.gr") is .Some(_)
+    assert email_problem("a b@c.gr") is .Some(_)
+    assert email_problem("a@b.gr\r\nBcc: x@y.z") is .Some(_)
+}
+
+test "numbers from requests are parsed defensively" {
+    assert parse_decimal("42") == .Some(42)
+    assert parse_decimal("") is .None
+    assert parse_decimal("-1") is .None
+    assert parse_decimal("1e3") is .None
+    assert parse_decimal(" 1") is .None
+    assert parse_decimal("999999999999999999") == .Some(999999999999999999)
+    assert parse_decimal("9999999999999999999") is .None
+    assert parse_id("0") is .None
+    assert parse_id(" 7 ") == .Some(7)
+    assert parse_bounded("500", 1, 100, 10) == 100
+    assert parse_bounded("0", 1, 100, 10) == 1
+    assert parse_bounded("x", 1, 100, 10) == 10
+}

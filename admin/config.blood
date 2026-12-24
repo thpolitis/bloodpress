@@ -1,0 +1,31 @@
+/// Admin configuration. `handle` uses `Config {}`; the app or tests pass their own to `handle_with`.
+namespace bloodpress.admin
+
+/// When the session cookie carries the `Secure` attribute.
+@derive(Copy, Eq, Show)
+pub enum CookieSecurity {
+    /// Secure unless the request is plain HTTP to `localhost`, `127.0.0.1` or `[::1]`.
+    Auto
+    Always
+    Never
+}
+
+/// Every tunable of the admin area.
+@derive(Eq, Show)
+pub struct Config {
+    /// Argon2id cost for new and rehashed passwords.
+    pub hash: HashParams = HashParams {}
+    pub cookie_security: CookieSecurity = .Auto
+    /// Lifetime of a login session.
+    pub session_days: i64 = 14
+    /// Read the client address from `X-Real-IP` / the last `X-Forwarded-For` hop. Enable only
+    /// behind a reverse proxy that sets them; otherwise clients could pick their own address.
+    pub trust_forwarded_for: bool = false
+    /// Failed logins allowed per login name and client address within two throttle windows.
+    pub max_login_failures: i64 = 5
+    pub throttle_window_secs: i64 = 900
+    /// Public URL prefix of the uploads directory, used for media thumbnails.
+    pub uploads_base: str = "/wp-content/uploads"
+    /// Rows per page in admin lists.
+    pub page_size: i64 = 20
+}

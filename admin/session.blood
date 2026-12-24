@@ -1,0 +1,145 @@
+/// Login sessions and CSRF tokens. The browser holds a 32-byte random token (base64url) in the
+/// `bp_session` cookie; the database holds only its SHA-256 hex. CSRF tokens are an HMAC of the
+/// session token, so they need no storage and die with the session.
+namespace bloodpress.admin
+
+pub const SESSION_COOKIE: str = "bp_session"
+/// Double-submit cookie protecting the login form, which runs before any session exists.
+pub const LOGIN_CSRF_COOKIE: str = "bp_login_csrf"
+/// Form field carrying the CSRF token on every state-changing POST.
+pub const CSRF_FIELD: str = "_csrf"
+
+priv const TOKEN_BYTES: u64 = 32
+priv const TOKEN_CHARS: u64 = 43
+priv const CSRF_CONTEXT: str = "bloodpress admin csrf v1"
+
+/// A signed-in request: the user and the raw session token from the cookie.
+@derive(Eq, Show)
+pub struct Auth {
+    pub user: bloodpress.core.User
+    pub token: str
+}
+
+/// The random source failed, so no token could be made.
+@derive(Copy, Eq, Show)
+pub struct NoEntropy {}
+
+/// A fresh random token: 32 bytes from `std.sys.Random` as unpadded base64url (43 chars).
+pub fn new_token() -> str needs { std.sys.Random } fails { NoEntropy } {
+    let raw: Vec<u8> = std.sys.Random.bytes(TOKEN_BYTES) catch { std.os.Errno { .. } => fail NoEntropy {} }
+    if raw.len() != TOKEN_BYTES { fail NoEntropy {} }
+    std.enc.base64_str(raw, .UrlNoPad)
+}
+
+/// Whether `token` has the exact shape `new_token` produces; anything else is never looked up.
+pub fn is_token_shape(token: str) -> bool {
+    if token.len() != TOKEN_CHARS { return false }
+    for i in 0..token.len() {
+        let b: u8 = token.byte(i)
+        let ok: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// The value stored in `sessions.token_hash`: lowercase hex SHA-256 of the token text.
+pub fn token_hash(token: str) -> str {
+    let bytes: [u8] = token
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+/// The CSRF token bound to session `token`.
+pub fn csrf_token(token: str) -> str {
+    let key: [u8] = token
+    let context: [u8] = CSRF_CONTEXT
+    std.enc.hex_32(std.crypto.hmac_sha256(key, context))
+}
+
+/// Whether `submitted` is the CSRF token of session `token`, compared in constant time.
+pub fn csrf_matches(token: str, submitted: str) -> bool {
+    let expected: str = csrf_token(token)
+    let a: [u8] = expected
+    let b: [u8] = submitted
+    std.crypto.ct_eq(a, b)
+}
+
+/// Stores a new session for `user_id` valid for `cfg.session_days` from now, purges expired
+/// sessions, and returns the raw token for the cookie.
+pub fn start_session(user_id: i64, cfg: Config) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, NoEntropy } {
+    let token: str = new_token()?
+    let now: i64 = now_epoch()
+    let now_text: str = format_datetime(now)
+    bloodpress.core.purge_sessions(now_text)?
+    bloodpress.core.create_session(bloodpress.core.Session {
+        token_hash: token_hash(token),
+        user_id,
+        created_at: now_text,
+        expires_at: format_datetime(now + cfg.session_days * 86400),
+    })?
+    token
+}
+
+/// The signed-in user behind `req`'s session cookie, when the session is live and the user still
+/// exists with admin access.
+pub fn current_auth(req: http.Request) -> Option<Auth> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(token) = request_cookie(req, SESSION_COOKIE) else { return .None }
+    if !is_token_shape(token) { return .None }
+    let .Some(session) = bloodpress.core.live_session(token_hash(token), format_datetime(now_epoch()))? else { return .None }
+    let .Some(user) = bloodpress.core.user(session.user_id)? else { return .None }
+    if !can(role_of(user), .AccessAdmin) { return .None }
+    .Some(Auth { user, token })
+}
+
+/// Deletes the session behind `token`.
+pub fn end_session(token: str) needs { sql.Db } fails { sql.Error } {
+    bloodpress.core.delete_session(token_hash(token))?
+}
+
+/// Deletes every session of `user_id` (after a password change or role removal).
+pub fn end_user_sessions(user_id: i64) needs { sql.Db } fails { sql.Error } {
+    bloodpress.core.delete_user_sessions(user_id)?
+}
+
+/// Whether cookies set in answer to `req` should be `Secure` under `cfg`.
+pub fn cookie_secure(req: http.Request, cfg: Config) -> bool {
+    match cfg.cookie_security {
+        .Always => true,
+        .Never => false,
+        .Auto => !is_plain_local(req),
+    }
+}
+
+/// A `Set-Cookie` value for `name` scoped to `PREFIX`; `max_age` 0 deletes the cookie.
+pub fn admin_cookie(name: str, value: str, secure: bool, max_age: u64) -> str {
+    let attrs: http.CookieOptions = http.CookieOptions { http_only: true, secure, same_site: .Lax, path: PREFIX, max_age: .Some(max_age) }
+    http.Cookie.format(name, value, attrs) ?? ""
+}
+
+/// Whether `req` reached us as plain HTTP addressed to a loopback host name.
+priv fn is_plain_local(req: http.Request) -> bool {
+    if req.header("x-forwarded-proto") is .Some(proto) {
+        if std.text.lower(proto.trim()) == "https" { return false }
+    }
+    let host: str = std.text.lower(req.header("host") ?? "")
+    let name: str = host_without_port(host)
+    name == "localhost" || name == "127.0.0.1" || name == "[::1]"
+}
+
+priv fn host_without_port(host: str) -> str {
+    if host.starts_with("[") {
+        if find_text(host, "]") is .Some(end) { return host[0..end + 1].clone() }
+        return host.clone()
+    }
+    if find_text(host, ":") is .Some(colon) { return host[0..colon].clone() }
+    host.clone()
+}
+
+/// The client address for throttling: the proxy-supplied one when `cfg` trusts it, else `""`.
+pub fn client_address(req: http.Request, cfg: Config) -> str {
+    if !cfg.trust_forwarded_for { return "" }
+    if req.header("x-real-ip") is .Some(ip) { return clip(ip.trim(), 64) }
+    let .Some(chain) = req.header("x-forwarded-for") else { return "" }
+    let hops: Vec<str> = chain.split(",")
+    if hops.is_empty() { return "" }
+    clip(hops[hops.len() - 1].trim(), 64)
+}

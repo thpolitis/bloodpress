@@ -1,0 +1,50 @@
+namespace bloodpress.admin
+
+test "Greek titles become greeklish slugs" {
+    assert slugify("Καλημέρα κόσμε") == "kalimera-kosme"
+    assert slugify("Η Μαρία στο νέο της σπίτι") == "i-maria-sto-neo-tis-spiti"
+    assert slugify("ΘΕΣΣΑΛΟΝΙΚΗ") == "thessaloniki"
+    assert slugify("Ψυχολογία & ξενάγηση") == "psyxologia-ksenagisi"
+    assert slugify("Αυτοκίνητο") == "aytokinito"
+    assert slugify("Ουρανός") == "ouranos"
+    assert slugify("Ούτε") == "oute"
+}
+
+test "eta-upsilon follows the greeklish lookahead rule" {
+    assert greeklish("ηυτ") == "ift"
+    assert greeklish("ηυ") == "if"
+    assert greeklish("ηυα") == "iua"
+}
+
+test "polytonic letters and iota subscripts fold" {
+    assert greeklish("ἀρχὴ") == "arxi"
+    assert greeklish("ᾳ") == "ai"
+    assert greeklish("ῳ") == "oi"
+    assert greeklish("Ϊ ϋ") == "i y"
+}
+
+test "Latin accents fold and punctuation collapses" {
+    assert slugify("Crème Brûlée — à la carte!") == "creme-brulee-a-la-carte"
+    assert slugify("  --Good,   Morning--  ") == "good-morning"
+    assert slugify("100% Real") == "100-real"
+    assert slugify("") == ""
+    assert slugify("!!!") == ""
+    assert slugify("日本語") == ""
+}
+
+test "slugs are capped at 200 bytes without a trailing dash" {
+    let long: str = ""
+    for _i in 0..150 { long.push("ab ") }
+    let s: str = slugify(long)
+    assert s.len() <= MAX_SLUG_BYTES
+    assert !s.ends_with("-")
+    assert s.starts_with("ab-ab-")
+}
+
+test "clean slug detection" {
+    assert is_clean_slug("good-morning")
+    assert !is_clean_slug("Good-Morning")
+    assert !is_clean_slug("good--morning")
+    assert !is_clean_slug("")
+    assert !is_clean_slug("-x")
+}

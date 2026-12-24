@@ -1,0 +1,260 @@
+/// Users: list, create, edit profile and role, reset password. Administrators only, except that
+/// every signed-in user may edit their own name, email and password.
+namespace bloodpress.admin
+
+priv const MAX_DISPLAY_NAME_BYTES: u64 = 250
+
+/// Why a user could not be created or changed (shown to the operator, never containing a password).
+@derive(Eq, Show)
+pub struct UserError {
+    pub message: str
+}
+
+/// `None` when `login` is acceptable: 3–60 characters of letters, digits, `_ . @ -`.
+pub fn login_problem(login: str) -> Option<str> {
+    if login.len() < 3 || login.len() > 60 { return .Some("The username must be 3 to 60 characters long.") }
+    for i in 0..login.len() {
+        let c: u8 = login.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '@' || c == '-'
+        if !ok { return .Some("The username may only contain letters, digits and _ . @ -") }
+    }
+    .None
+}
+
+/// `None` when `email` is a plausible address (or empty, which WordPress-imported users may have).
+pub fn email_problem(email: str) -> Option<str> {
+    if email.is_empty() { return .None }
+    if email.len() > 100 { return .Some("The email address is too long.") }
+    let at: u64 = 0
+    let ats: u64 = 0
+    for i in 0..email.len() {
+        let c: u8 = email.byte(i)
+        if c <= ' ' || c >= 0x7f || c == '<' || c == '>' || c == '"' || c == '\\' || c == ',' || c == ';' { return .Some("The email address contains characters that are not allowed.") }
+        if c == '@' { ats += 1; at = i }
+    }
+    if ats != 1 || at == 0 || at + 1 >= email.len() || find_text(email[at + 1..].clone(), ".") is .None {
+        return .Some("Enter a valid email address.")
+    }
+    .None
+}
+
+/// Number of users with the administrator role.
+pub fn administrator_count() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM users WHERE role = 'administrator'".scalar<i64>()?
+}
+
+/// A `users.slug` for `login` no other user has.
+pub fn unique_user_slug(login: str, self_id: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let base: str = slugify(login)
+    if base.is_empty() { base = "user" }
+    let candidate: str = base.clone()
+    for n in 2..200 {
+        let taken: i64 = sql"SELECT count(*) FROM users WHERE slug = $candidate AND id <> $self_id".scalar<i64>()?
+        if taken == 0 { return candidate }
+        candidate = "$base-$n"
+    }
+    "$base-$self_id"
+}
+
+/// The fields of a user being created. `display_name` defaults to the login when empty.
+@derive(Eq, Show)
+pub struct NewUser {
+    pub login: str
+    pub email: str = ""
+    pub display_name: str = ""
+    pub password: str = ""
+    pub role: str = "subscriber"
+}
+
+/// Creates a user after validating every field; returns the new id.
+pub fn insert_user(user: NewUser, params: HashParams) -> i64
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { UserError, sql.Error }
+{
+    let login = user.login
+    let email = user.email
+    let display_name = user.display_name
+    let password = user.password
+    let role = user.role
+    let clean_login: str = login.trim()
+    if login_problem(clean_login) is .Some(m) { fail UserError { message: m } }
+    let clean_email: str = email.trim()
+    if email_problem(clean_email) is .Some(m) { fail UserError { message: m } }
+    if !is_known_role(role) { fail UserError { message: "Unknown role." } }
+    if password_problem(password) is .Some(m) { fail UserError { message: m } }
+    if bloodpress.core.user_by_login(clean_login)? is .Some(_) { fail UserError { message: "That username is taken." } }
+    let hash: str = hash_password(password, params) catch { HashFailure { reason } => fail UserError { message: reason } }
+    let name: str = clip(display_name.trim(), MAX_DISPLAY_NAME_BYTES)
+    bloodpress.core.save_user(bloodpress.core.User {
+        login: clean_login.clone(),
+        email: clean_email,
+        display_name: if name.is_empty() { clean_login.clone() } else { name },
+        slug: unique_user_slug(clean_login, 0)?,
+        password_hash: hash,
+        role: role.clone(),
+        registered_at: format_datetime(now_epoch()),
+    })?
+}
+
+/// Replaces `user_id`'s password and ends all of their sessions.
+pub fn replace_password(user_id: i64, password: str, params: HashParams) needs { sql.Db, std.sys.Random } fails { UserError, sql.Error } {
+    if password_problem(password) is .Some(m) { fail UserError { message: m } }
+    let .Some(user) = bloodpress.core.user(user_id)? else { fail UserError { message: "No such user." } }
+    let hash: str = hash_password(password, params) catch { HashFailure { reason } => fail UserError { message: reason } }
+    bloodpress.core.save_user(bloodpress.core.User { password_hash: hash, ..user.clone() })?
+    end_user_sessions(user_id)?
+}
+
+pub fn user_list(auth: Auth, notice: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if !can(role_of(auth.user), .ManageUsers) { return forbidden() }
+    let b: http.HtmlBuf = page_start(auth, "/users", "Users")
+    notice_into(mut b, notice, false)
+    b.raw("<p>")
+    link_into(mut b, admin_url("/users/new"), "Add new user")
+    b.raw("</p><table><tr><th>Username</th><th>Name</th><th>Email</th><th>Role</th></tr>")
+    for u in bloodpress.core.users()? {
+        b.raw("<tr><td>")
+        link_into(mut b, admin_url("/users/${u.id}"), u.login)
+        b.raw("</td><td>")
+        b.text(u.display_name)
+        b.raw("</td><td>")
+        b.text(u.email)
+        b.raw("</td><td>")
+        b.text(u.role)
+        b.raw("</td></tr>")
+    }
+    b.raw("</table>")
+    page_finish(move b, 200)
+}
+
+priv fn role_options() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for r in assignable_roles() { out.push((r.clone(), r.clone())) }
+    out
+}
+
+pub fn user_new_form(auth: Auth) -> http.Response {
+    if !can(role_of(auth.user), .ManageUsers) { return forbidden() }
+    user_new_page(auth, NewUser { login: "", email: "", display_name: "", role: "author" }, [], 200)
+}
+
+priv fn user_new_page(auth: Auth, form: NewUser, errors: Vec<str>, status: u16) -> http.Response {
+    let login = form.login
+    let email = form.email
+    let name = form.display_name
+    let role = form.role
+    let b: http.HtmlBuf = page_start(auth, "/users", "Add user")
+    errors_into(mut b, errors)
+    b.raw(r#"<div class="card">"#)
+    form_open(mut b, admin_url("/users/new"), auth, "")
+    input_into(mut b, Field { label: "Username", name: "user_login", kind: "text", value: login.clone() })
+    input_into(mut b, Field { label: "Email", name: "email", kind: "email", value: email.clone() })
+    input_into(mut b, Field { label: "Display name", name: "display_name", kind: "text", value: name.clone() })
+    select_into(mut b, "Role", "role", role_options(), role)
+    input_into(mut b, Field { label: "Password (at least $MIN_PASSWORD_CHARS characters)", name: "pass1", kind: "password", value: "" })
+    input_into(mut b, Field { label: "Repeat password", name: "pass2", kind: "password", value: "" })
+    b.raw(r#"<p><button type="submit">Add user</button></p></form></div>"#)
+    page_finish(move b, status)
+}
+
+pub fn user_create(cfg: Config, auth: Auth, f: Fields) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    if !can(role_of(auth.user), .ManageUsers) { return forbidden() }
+    let login: str = clip(f.trimmed("user_login"), 200)
+    let email: str = clip(f.trimmed("email"), 200)
+    let name: str = clip(f.trimmed("display_name"), MAX_DISPLAY_NAME_BYTES)
+    let role: str = f.get("role")
+    let pass1: str = f.get("pass1")
+    if pass1 != f.get("pass2") {
+        return user_new_page(auth, NewUser { login: login.clone(), email: email.clone(), display_name: name.clone(), role: role.clone() }, ["The passwords do not match."], 422)
+    }
+    let id: i64 = insert_user(NewUser { login: login.clone(), email: email.clone(), display_name: name.clone(), password: pass1.clone(), role: role.clone() }, cfg.hash) catch {
+        UserError { message } => return user_new_page(auth, NewUser { login: login.clone(), email: email.clone(), display_name: name.clone(), role: role.clone() }, [message], 422),
+        e => fail e,
+    }
+    redirect(admin_url("/users/$id?msg=created"))
+}
+
+/// Whether `auth` may open user `id`'s page: administrators any, everyone their own.
+priv fn may_edit_user(auth: Auth, id: i64) -> bool {
+    can(role_of(auth.user), .ManageUsers) || auth.user.id == id
+}
+
+pub fn user_edit_form(auth: Auth, id: i64, notice: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if !may_edit_user(auth, id) { return forbidden() }
+    let .Some(user) = bloodpress.core.user(id)? else { return not_found() }
+    user_edit_page(auth, user, notice, [], 200)
+}
+
+priv fn user_edit_page(auth: Auth, user: bloodpress.core.User, notice: str, errors: Vec<str>, status: u16) -> http.Response {
+    let manage: bool = can(role_of(auth.user), .ManageUsers)
+    let b: http.HtmlBuf = page_start(auth, if manage { "/users" } else { "" }, "Edit user")
+    notice_into(mut b, notice, false)
+    errors_into(mut b, errors)
+    b.raw(r#"<div class="grid"><div class="card"><p>Username: <b>"#)
+    b.text(user.login)
+    b.raw("</b></p>")
+    form_open(mut b, admin_url("/users/${user.id}"), auth, "")
+    input_into(mut b, Field { label: "Display name", name: "display_name", kind: "text", value: user.display_name.clone() })
+    input_into(mut b, Field { label: "Email", name: "email", kind: "email", value: user.email.clone() })
+    if manage && user.id != auth.user.id {
+        select_into(mut b, "Role", "role", role_options(), user.role)
+    }
+    b.raw(r#"<p><button type="submit">Save</button></p></form></div><div class="card"><h2>Set a new password</h2>"#)
+    form_open(mut b, admin_url("/users/${user.id}/password"), auth, "")
+    if user.id == auth.user.id {
+        input_into(mut b, Field { label: "Current password", name: "current_pass", kind: "password", value: "" })
+    }
+    input_into(mut b, Field { label: "New password", name: "pass1", kind: "password", value: "" })
+    input_into(mut b, Field { label: "Repeat new password", name: "pass2", kind: "password", value: "" })
+    b.raw(r#"<p class="muted">Every session of this user is signed out.</p><p><button type="submit">Change password</button></p></form></div></div>"#)
+    page_finish(move b, status)
+}
+
+pub fn user_update(auth: Auth, id: i64, f: Fields) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if !may_edit_user(auth, id) { return forbidden() }
+    let .Some(user) = bloodpress.core.user(id)? else { return not_found() }
+    let errors: Vec<str> = []
+    let name: str = clip(f.trimmed("display_name"), MAX_DISPLAY_NAME_BYTES)
+    let email: str = clip(f.trimmed("email"), 200)
+    if email_problem(email) is .Some(m) { errors.push(m) }
+    let role: str = user.role.clone()
+    if can(role_of(auth.user), .ManageUsers) && id != auth.user.id && f.has("role") {
+        let wanted: str = f.get("role")
+        if !is_known_role(wanted) {
+            errors.push("Unknown role.")
+        } else if user.role == "administrator" && wanted != "administrator" && administrator_count()? <= 1 {
+            errors.push("The last administrator cannot be demoted.")
+        } else {
+            role = wanted
+        }
+    }
+    let updated: bloodpress.core.User = bloodpress.core.User {
+        display_name: if name.is_empty() { user.login.clone() } else { name },
+        email,
+        role: role.clone(),
+        ..user.clone()
+    }
+    if !errors.is_empty() { return user_edit_page(auth, updated, "", errors, 422) }
+    bloodpress.core.save_user(updated)?
+    if !can(parse_role(role), .AccessAdmin) { end_user_sessions(id)? }
+    redirect(admin_url("/users/$id?msg=saved"))
+}
+
+pub fn user_password(cfg: Config, auth: Auth, id: i64, f: Fields) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    if !may_edit_user(auth, id) { return forbidden() }
+    let .Some(user) = bloodpress.core.user(id)? else { return not_found() }
+    let pass1: str = f.get("pass1")
+    if pass1 != f.get("pass2") { return user_edit_page(auth, user, "", ["The passwords do not match."], 422) }
+    if id == auth.user.id {
+        let ok: bool = verify_password(f.get("current_pass"), user.password_hash, cfg.hash) is .Match { .. }
+        if !ok { return user_edit_page(auth, user, "", ["The current password is incorrect."], 422) }
+    }
+    replace_password(id, pass1, cfg.hash) catch {
+        UserError { message } => return user_edit_page(auth, user, "", [message], 422),
+        e => fail e,
+    }
+    if id == auth.user.id {
+        return redirect(admin_url("/login?msg=password"))
+    }
+    redirect(admin_url("/users/$id?msg=password"))
+}

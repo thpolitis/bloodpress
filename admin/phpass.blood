@@ -1,0 +1,87 @@
+/// phpass "portable" hashes (`$P$` from WordPress, `$H$` from phpBB3), ported from WordPress's
+/// `wp-includes/class-phpass.php` (`crypt_private` and `encode64`): iterated MD5 over an 8-char
+/// salt, printed in the phpass itoa64 alphabet.
+namespace bloodpress.admin
+
+priv const ITOA64: str = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+/// Highest iteration exponent accepted. WordPress writes 13 (`B`, 8192 rounds); class-phpass
+/// allows up to 30, but 2^30 MD5 rounds per login is a denial of service, so stop at 2^20.
+pub const PHPASS_MAX_LOG2: u64 = 20
+
+priv const PHPASS_MIN_LOG2: u64 = 7
+priv const PHPASS_HASH_LEN: u64 = 34
+
+/// Whether `hash` has the shape of a phpass portable hash this verifier accepts.
+pub fn is_phpass_hash(hash: str) -> bool {
+    phpass_rounds(hash) is .Some(_)
+}
+
+/// Whether `password` matches the phpass portable hash `hash`.
+pub fn phpass_verify(password: [u8], hash: str) -> bool {
+    let .Some(rounds) = phpass_rounds(hash) else { return false }
+    let computed: str = phpass_crypt(password, hash[0..12], rounds)
+    let a: [u8] = computed
+    let b: [u8] = hash
+    std.crypto.ct_eq(a, b)
+}
+
+/// The MD5 round count `hash`'s setting asks for, or `None` when it is not a well-formed `$P$` or
+/// `$H$` hash with an exponent in `7..=PHPASS_MAX_LOG2`.
+priv fn phpass_rounds(hash: str) -> Option<u64> {
+    if hash.len() != PHPASS_HASH_LEN { return .None }
+    if !(hash.starts_with(r"$P$") || hash.starts_with(r"$H$")) { return .None }
+    for i in 3..hash.len() {
+        if itoa64_index(hash.byte(i)) is .None { return .None }
+    }
+    let .Some(log2) = itoa64_index(hash.byte(3)) else { return .None }
+    if log2 < PHPASS_MIN_LOG2 || log2 > PHPASS_MAX_LOG2 { return .None }
+    .Some(1 << log2)
+}
+
+/// `crypt_private`: the 12-char `setting` followed by the encoded iterated digest.
+priv fn phpass_crypt(password: [u8], setting: view str, rounds: u64) -> str {
+    let salt: view str = setting[4..12]
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16 + password.len())
+    buf.push_str(salt)
+    buf.push_bytes(password)
+    let digest: [u8; 16] = std.crypto.md5(buf.view_of())
+    for _round in 0..rounds {
+        buf.clear()
+        buf.push_bytes(digest)
+        buf.push_bytes(password)
+        digest = std.crypto.md5(buf.view_of())
+    }
+    let out: str = setting.to_owned()
+    push_itoa64(mut out, digest)
+    out
+}
+
+priv fn itoa64_index(c: u8) -> Option<u64> {
+    if c == '.' { return .Some(0) }
+    if c == '/' { return .Some(1) }
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u64() + 2) }
+    if c >= 'A' && c <= 'Z' { return .Some((c - 'A').to_u64() + 12) }
+    if c >= 'a' && c <= 'z' { return .Some((c - 'a').to_u64() + 38) }
+    .None
+}
+
+/// phpass `encode64`: little-endian 6-bit groups of `input`.
+priv fn push_itoa64(mut out: str, input: [u8]) {
+    let count: u64 = input.len()
+    let i: u64 = 0
+    while i < count {
+        let value: u64 = input[i].to_u64()
+        i += 1
+        out.push_byte(ITOA64.byte(value & 0x3f) & 127)
+        if i < count { value = value | (input[i].to_u64() << 8) }
+        out.push_byte(ITOA64.byte((value >> 6) & 0x3f) & 127)
+        if i >= count { break }
+        i += 1
+        if i < count { value = value | (input[i].to_u64() << 16) }
+        out.push_byte(ITOA64.byte((value >> 12) & 0x3f) & 127)
+        if i >= count { break }
+        i += 1
+        out.push_byte(ITOA64.byte((value >> 18) & 0x3f) & 127)
+    }
+}

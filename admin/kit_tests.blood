@@ -1,0 +1,146 @@
+namespace bloodpress.admin
+
+// Shared fixtures for the request-flow tests: a deterministic random source, request builders,
+// response readers and a seeded database.
+
+/// A `std.sys.Random` that never repeats within one `provide`: each call draws the SplitMix64
+/// stream of the next seed.
+layer CountingRandom: std.sys.Random {
+    let seed: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(1)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let next: u64 = std.sync.Shared.with_mutex(seed, { mut s =>
+            s += 1
+            s
+        })
+        std.rand.stream_bytes(next, n)
+    }
+}
+
+priv const TEST_HASH: HashParams = HashParams { mem_kib: 64, iterations: 1, parallelism: 1 }
+
+/// 2026-12-24 12:00:00 UTC.
+priv const TEST_NOW: i64 = 1798113600
+
+priv fn test_config() -> Config {
+    Config { hash: TEST_HASH }
+}
+
+/// Moves the test clock to `TEST_NOW`.
+priv fn set_test_time() needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.seconds(TEST_NOW))
+}
+
+/// Migrates the schema and creates `admin` (administrator), `eddie` (editor), `autumn` (author) and
+/// `subby` (subscriber), each with password `correct horse`.
+priv fn seed_site() needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, UserError } {
+    let _ = bloodpress.core.migrate()?
+    bloodpress.core.set_option("timezone_string", "Europe/Athens")?
+    let _ = insert_user(NewUser { login: "admin", email: "admin@example.com", display_name: "Site Admin", password: "correct horse", role: "administrator" }, TEST_HASH)?
+    let _ = insert_user(NewUser { login: "eddie", email: "ed@example.com", display_name: "Ed", password: "correct horse", role: "editor" }, TEST_HASH)?
+    let _ = insert_user(NewUser { login: "autumn", email: "au@example.com", display_name: "Au", password: "correct horse", role: "author" }, TEST_HASH)?
+    let _ = insert_user(NewUser { login: "subby", email: "sub@example.com", display_name: "Sub", password: "correct horse", role: "subscriber" }, TEST_HASH)?
+}
+
+/// A parsed request: `method` and `target` as on the request line, an optional `Cookie` header
+/// value and an optional urlencoded body.
+priv fn build_request(method: str, target: str, cookie: str, body: str) -> http.Request fails { std.NotFound } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx.push_str(method)
+    rx.push_str(" ")
+    rx.push_str(target)
+    rx.push_str(" HTTP/1.1\r\nHost: localhost:8080\r\n")
+    if !cookie.is_empty() {
+        rx.push_str("Cookie: ")
+        rx.push_str(cookie)
+        rx.push_str("\r\n")
+    }
+    if !body.is_empty() {
+        rx.push_str("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ")
+        rx.push_u64(body.len())
+        rx.push_str("\r\n")
+    }
+    rx.push_str("\r\n")
+    rx.push_str(body)
+    let scan: u64 = 0
+    let parsed: http.Parsed = http.next_request(rx.view_of(), mut scan, 1048576)
+    let .Whole { req: wire } = parsed else { fail std.NotFound {} }
+    http.Request.from_wire(wire, move rx)
+}
+
+priv fn get(target: str, cookie: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { std.NotFound } {
+    let req: http.Request = build_request("GET", target, cookie, "")?
+    handle_with(test_config(), req)
+}
+
+priv fn post(target: str, cookie: str, body: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { std.NotFound } {
+    let req: http.Request = build_request("POST", target, cookie, body)?
+    handle_with(test_config(), req)
+}
+
+priv fn body_of(r: http.Response) -> str {
+    std.bytes.to_str(r.body.as_bytes()) ?? ""
+}
+
+priv fn location_of(r: http.Response) -> str {
+    r.header("location") ?? ""
+}
+
+/// Every `Set-Cookie` value on `r`.
+priv fn set_cookies(r: http.Response) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in r.headers.split("\r\n") {
+        let lower: str = std.text.lower(line)
+        if lower.starts_with("set-cookie:") { out.push(line[11..].trim()) }
+    }
+    out
+}
+
+/// The value `r` sets for cookie `name`, or `""`.
+priv fn cookie_value(r: http.Response, name: str) -> str {
+    let prefix: str = name.clone()
+    prefix.push("=")
+    for c in set_cookies(r) {
+        if c.starts_with(prefix) {
+            let rest: str = c[prefix.len()..].clone()
+            return if find_text(rest, ";") is .Some(end) { rest[0..end].clone() } else { rest }
+        }
+    }
+    ""
+}
+
+/// The `value` of the first `<input name="field">` in `html`, or `""`.
+priv fn input_value(html: str, field: str) -> str {
+    let marker: str = "name=\"$field\" value=\""
+    let .Some(at) = find_text(html, marker) else { return "" }
+    let rest: str = html[at + marker.len()..].clone()
+    let .Some(end) = find_text(rest, "\"") else { return "" }
+    rest[0..end].clone()
+}
+
+/// Logs `login` in with `password` through the real form and returns the `Cookie` header value
+/// for the session, or `""` when the login did not succeed.
+priv fn login_as(login: str, password: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { std.NotFound } {
+    let form: http.Response = get("/bp-admin/login", "")?
+    let login_token: str = cookie_value(form, LOGIN_CSRF_COOKIE)
+    let field: str = input_value(body_of(form), "_login_csrf")
+    let body: str = "_login_csrf=$field&log=${url_encode(login)}&pwd=${url_encode(password)}&next=%2Fbp-admin%2F"
+    let answer: http.Response = post("/bp-admin/login", "$LOGIN_CSRF_COOKIE=$login_token", body)?
+    let session: str = cookie_value(answer, SESSION_COOKIE)
+    if answer.status != 303 || session.is_empty() { return "" }
+    "$SESSION_COOKIE=$session"
+}
+
+/// The CSRF token embedded in the page at `target` for the session `cookie`.
+priv fn csrf_for(target: str, cookie: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { std.NotFound } {
+    input_value(body_of(get(target, cookie)?), CSRF_FIELD)
+}
+
+/// The id at the end of a `/bp-admin/edit/<id>?...` location.
+priv fn edited_id(location: str) -> i64 {
+    let prefix: str = "/bp-admin/edit/"
+    if !location.starts_with(prefix) { return 0 }
+    let rest: str = location[prefix.len()..].clone()
+    let end: u64 = find_text(rest, "?") ?? rest.len()
+    parse_id(rest[0..end].clone()) ?? 0
+}

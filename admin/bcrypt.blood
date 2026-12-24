@@ -1,0 +1,212 @@
+/// bcrypt (`$2a$`, `$2b$`, `$2y$`) verification, ported from OpenBSD's `bcrypt.c`: the
+/// EksBlowfish key schedule over the first 72 bytes of the NUL-terminated password, then 64
+/// Blowfish encryptions of "OrpheanBeholderScryDoubt". Used for WordPress 6.8+ `$wp$2y$` hashes
+/// and plain `password_hash()` hashes carried over by the importer.
+namespace bloodpress.admin
+
+/// The bcrypt radix-64 alphabet (not RFC 4648 order).
+priv const BCRYPT_ALPHABET: str = "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+/// Highest cost accepted when verifying. A cost of 18 already takes seconds; anything above it in
+/// the database is treated as hostile rather than stalling a request thread.
+pub const BCRYPT_MAX_COST: u64 = 18
+
+priv const BCRYPT_MIN_COST: u64 = 4
+priv const BCRYPT_KEY_MAX: u64 = 72
+priv const BCRYPT_SALT_CHARS: u64 = 22
+priv const BCRYPT_HASH_CHARS: u64 = 31
+priv const BCRYPT_PREFIX_LEN: u64 = 7
+
+/// A parsed `$2y$NN$<22 salt chars><31 hash chars>` string.
+priv struct BcryptSetting {
+    priv cost: u64
+    priv salt: Vec<u8>
+    priv expected: str
+}
+
+/// Whether `hash` has the shape of a bcrypt string this verifier accepts.
+pub fn is_bcrypt_hash(hash: str) -> bool {
+    parse_bcrypt(hash) is .Some(_)
+}
+
+/// Whether `password` matches the bcrypt string `hash`. A malformed hash, an unsupported variant
+/// or a cost outside `4..=BCRYPT_MAX_COST` answers `false`.
+pub fn bcrypt_verify(password: [u8], hash: str) -> bool {
+    let .Some(setting) = parse_bcrypt(hash) else { return false }
+    let key: Vec<u8> = bcrypt_key(password)
+    let raw: [u8; 23] = bcrypt_raw(setting.cost, setting.salt, key)
+    let computed: str = bcrypt_encode(raw)
+    let a: [u8] = computed
+    let b: [u8] = setting.expected
+    std.crypto.ct_eq(a, b)
+}
+
+priv fn parse_bcrypt(hash: str) -> Option<BcryptSetting> {
+    if hash.len() != BCRYPT_PREFIX_LEN + BCRYPT_SALT_CHARS + BCRYPT_HASH_CHARS { return .None }
+    if hash.byte(0) != '$' || hash.byte(1) != '2' || hash.byte(3) != '$' || hash.byte(6) != '$' { return .None }
+    let variant: u8 = hash.byte(2)
+    if variant != 'a' && variant != 'b' && variant != 'y' { return .None }
+    let d1: u8 = hash.byte(4)
+    let d2: u8 = hash.byte(5)
+    if d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9' { return .None }
+    let cost: u64 = (d1 - '0').to_u64() * 10 + (d2 - '0').to_u64()
+    if cost < BCRYPT_MIN_COST || cost > BCRYPT_MAX_COST { return .None }
+    let salt_text: view str = hash[BCRYPT_PREFIX_LEN..BCRYPT_PREFIX_LEN + BCRYPT_SALT_CHARS]
+    let expected: view str = hash[BCRYPT_PREFIX_LEN + BCRYPT_SALT_CHARS..]
+    for i in 0..expected.len() {
+        if bcrypt_index(expected.byte(i)) is .None { return .None }
+    }
+    let .Some(salt) = bcrypt_decode(salt_text, 16) else { return .None }
+    .Some(BcryptSetting { cost, salt, expected: expected.to_owned() })
+}
+
+/// The bcrypt key: `password` plus its terminating NUL, cut to 72 bytes.
+priv fn bcrypt_key(password: [u8]) -> Vec<u8> {
+    let n: u64 = std.num.min(password.len(), BCRYPT_KEY_MAX - 1)
+    let key: Vec<u8> = Vec.with_capacity(n + 1)
+    for i in 0..n {
+        key.push(password[i])
+    }
+    key.push(0)
+    key
+}
+
+priv fn bcrypt_index(c: u8) -> Option<u64> {
+    if c == '.' { return .Some(0) }
+    if c == '/' { return .Some(1) }
+    if c >= 'A' && c <= 'Z' { return .Some((c - 'A').to_u64() + 2) }
+    if c >= 'a' && c <= 'z' { return .Some((c - 'a').to_u64() + 28) }
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u64() + 54) }
+    .None
+}
+
+/// Decodes bcrypt radix-64 `text` into exactly `len` bytes, or `None` on a foreign character or
+/// short input.
+priv fn bcrypt_decode(text: view str, len: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let at: u64 = 0
+    while out.len() < len {
+        if at + 1 >= text.len() { return .None }
+        let .Some(c1) = bcrypt_index(text.byte(at)) else { return .None }
+        let .Some(c2) = bcrypt_index(text.byte(at + 1)) else { return .None }
+        out.push(((c1 << 2) | ((c2 & 0x30) >> 4)).to_u8())
+        if out.len() >= len { break }
+        if at + 2 >= text.len() { return .None }
+        let .Some(c3) = bcrypt_index(text.byte(at + 2)) else { return .None }
+        out.push((((c2 & 0x0f) << 4) | ((c3 & 0x3c) >> 2)).to_u8())
+        if out.len() >= len { break }
+        if at + 3 >= text.len() { return .None }
+        let .Some(c4) = bcrypt_index(text.byte(at + 3)) else { return .None }
+        out.push((((c3 & 0x03) << 6) | c4).to_u8())
+        at += 4
+    }
+    .Some(out)
+}
+
+/// Encodes `data` in bcrypt radix-64 without padding.
+priv fn bcrypt_encode(data: [u8]) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < data.len() {
+        let c1: u64 = data[at].to_u64()
+        out.push_byte(BCRYPT_ALPHABET.byte(c1 >> 2) & 127)
+        let c1_low: u64 = (c1 & 0x03) << 4
+        if at + 1 >= data.len() {
+            out.push_byte(BCRYPT_ALPHABET.byte(c1_low) & 127)
+            break
+        }
+        let c2: u64 = data[at + 1].to_u64()
+        out.push_byte(BCRYPT_ALPHABET.byte(c1_low | (c2 >> 4)) & 127)
+        let c2_low: u64 = (c2 & 0x0f) << 2
+        if at + 2 >= data.len() {
+            out.push_byte(BCRYPT_ALPHABET.byte(c2_low) & 127)
+            break
+        }
+        let c3: u64 = data[at + 2].to_u64()
+        out.push_byte(BCRYPT_ALPHABET.byte(c2_low | (c3 >> 6)) & 127)
+        out.push_byte(BCRYPT_ALPHABET.byte(c3 & 0x3f) & 127)
+        at += 3
+    }
+    out
+}
+
+/// The 23 output bytes of bcrypt for `cost`, a 16-byte `salt` and a prepared `key`.
+priv fn bcrypt_raw(cost: u64, salt: [u8], key: [u8]) -> [u8; 23] {
+    let state: [u32; 1042] = BLOWFISH_INIT
+    blowfish_expand(mut state, salt, key)
+    let rounds: u64 = 1 << cost
+    for _round in 0..rounds {
+        blowfish_expand(mut state, b"", key)
+        blowfish_expand(mut state, b"", salt)
+    }
+    let text: [u32; 6] = [0x4f727068, 0x65616e42, 0x65686f6c, 0x64657253, 0x63727944, 0x6f756274]
+    for _pass in 0..64 {
+        for j in 0..3 {
+            let pair: (u32, u32) = blowfish_encipher(state, text[2 * j], text[2 * j + 1])
+            text[2 * j] = pair.0
+            text[2 * j + 1] = pair.1
+        }
+    }
+    let out: [u8; 23] = [0u8; 23]
+    for i in 0..23 {
+        let word: u32 = text[i / 4]
+        let shift: u32 = (24 - (i % 4) * 8).to_u32()
+        out[i] = ((word >> shift) & 0xff).to_u8()
+    }
+    out
+}
+
+/// The next big-endian word of `data`, cycling back to its start (OpenBSD `Blowfish_stream2word`).
+priv fn stream_word(data: [u8], mut pos: u64) -> u32 {
+    let word: u32 = 0
+    for _k in 0..4 {
+        if pos >= data.len() { pos = 0 }
+        word = (word << 8) | data[pos].to_u32()
+        pos += 1
+    }
+    word
+}
+
+/// `Blowfish_expandstate` when `salt` is non-empty, `Blowfish_expand0state` when it is empty.
+priv fn blowfish_expand(mut state: [u32], salt: [u8], key: [u8]) {
+    let key_pos: u64 = 0
+    for i in 0..18 {
+        state[i] = state[i] ^ stream_word(key, mut key_pos)
+    }
+    let salted: bool = salt.len() > 0
+    let salt_pos: u64 = 0
+    let left: u32 = 0
+    let right: u32 = 0
+    let i: u64 = 0
+    while i < 1042 {
+        if salted {
+            left = left ^ stream_word(salt, mut salt_pos)
+            right = right ^ stream_word(salt, mut salt_pos)
+        }
+        let pair: (u32, u32) = blowfish_encipher(state, left, right)
+        left = pair.0
+        right = pair.1
+        state[i] = left
+        state[i + 1] = right
+        i += 2
+    }
+}
+
+@overflow(wrap)
+priv fn blowfish_f(state: [u32], x: u32) -> u32 {
+    let a: u32 = state[18 + (x >> 24).to_u64()]
+    let b: u32 = state[274 + ((x >> 16) & 0xff).to_u64()]
+    let c: u32 = state[530 + ((x >> 8) & 0xff).to_u64()]
+    let d: u32 = state[786 + (x & 0xff).to_u64()]
+    ((a + b) ^ c) + d
+}
+
+priv fn blowfish_encipher(state: [u32], left: u32, right: u32) -> (u32, u32) {
+    let xl: u32 = left ^ state[0]
+    let xr: u32 = right
+    for i in 0..8 {
+        xr = xr ^ blowfish_f(state, xl) ^ state[2 * i + 1]
+        xl = xl ^ blowfish_f(state, xr) ^ state[2 * i + 2]
+    }
+    (xr ^ state[17], xl)
+}

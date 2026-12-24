@@ -1,0 +1,102 @@
+/// Site settings stored in `options`.
+namespace bloodpress.admin
+
+priv const PERMALINK_TAGS: [str; 10] = ["%year%", "%monthnum%", "%day%", "%hour%", "%minute%", "%second%", "%post_id%", "%postname%", "%category%", "%author%"]
+
+/// The submitted settings.
+priv struct SiteSettings {
+    priv blogname: str
+    priv blogdescription: str
+    priv posts_per_page: str
+    priv permalink_structure: str
+    priv show_on_front: str
+    priv page_on_front: str
+}
+
+priv fn stored_settings() -> SiteSettings needs { sql.Db } fails { sql.Error } {
+    SiteSettings {
+        blogname: bloodpress.core.option("blogname")? ?? "",
+        blogdescription: bloodpress.core.option("blogdescription")? ?? "",
+        posts_per_page: bloodpress.core.option_or("posts_per_page", "10")?,
+        permalink_structure: bloodpress.core.option_or("permalink_structure", "/%postname%/")?,
+        show_on_front: bloodpress.core.option_or("show_on_front", "posts")?,
+        page_on_front: bloodpress.core.option_or("page_on_front", "0")?,
+    }
+}
+
+pub fn settings_form(auth: Auth, notice: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if !can(role_of(auth.user), .ManageSettings) { return forbidden() }
+    settings_page(auth, stored_settings()?, notice, [], 200)?
+}
+
+priv fn settings_page(auth: Auth, s: SiteSettings, notice: str, errors: Vec<str>, status: u16) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let b: http.HtmlBuf = page_start(auth, "/settings", "Settings")
+    notice_into(mut b, notice, false)
+    errors_into(mut b, errors)
+    b.raw(r#"<div class="card">"#)
+    form_open(mut b, admin_url("/settings"), auth, "")
+    input_into(mut b, Field { label: "Site title", name: "blogname", kind: "text", value: s.blogname.clone() })
+    input_into(mut b, Field { label: "Tagline", name: "blogdescription", kind: "text", value: s.blogdescription.clone() })
+    input_into(mut b, Field { label: "Posts per page", name: "posts_per_page", kind: "number", value: s.posts_per_page.clone() })
+    input_into(mut b, Field { label: "Permalink structure (e.g. /%category%/%postname%/)", name: "permalink_structure", kind: "text", value: s.permalink_structure.clone() })
+    select_into(mut b, "Front page shows", "show_on_front", [("posts", "Latest posts"), ("page", "A static page")], s.show_on_front)
+    let pages: Vec<(str, str)> = [("0", "(none)")]
+    for p in bloodpress.core.posts(bloodpress.core.PostQuery { kind: "page", status: "publish", limit: 1000 })? {
+        pages.push(("${p.id}", if p.title.is_empty() { "#${p.id}" } else { p.title.clone() }))
+    }
+    select_into(mut b, "Static front page", "page_on_front", pages, s.page_on_front)
+    b.raw(r#"<p><button type="submit">Save settings</button></p></form></div>"#)
+    page_finish(move b, status)
+}
+
+/// `None` when `structure` is a usable permalink structure: starts with `/`, uses only URL-safe
+/// characters and known `%tags%`, and identifies the post by `%postname%` or `%post_id%`.
+pub fn permalink_problem(structure: str) -> Option<str> {
+    if !structure.starts_with("/") || structure.len() > 200 { return .Some("The permalink structure must start with / and be at most 200 characters.") }
+    if find_text(structure, "%postname%") is .None && find_text(structure, "%post_id%") is .None {
+        return .Some("The permalink structure must contain %postname% or %post_id%.")
+    }
+    let rest: str = structure.clone()
+    for tag in PERMALINK_TAGS { rest = rest.replace(tag, "") }
+    for i in 0..rest.len() {
+        let c: u8 = rest.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '-' || c == '_' || c == '.'
+        if !ok { return .Some("The permalink structure contains an unknown %tag% or a character that is not allowed.") }
+    }
+    if find_text(structure, "//") is .Some(_) { return .Some("The permalink structure cannot contain //.") }
+    .None
+}
+
+pub fn settings_save(auth: Auth, f: Fields) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if !can(role_of(auth.user), .ManageSettings) { return forbidden() }
+    let s: SiteSettings = SiteSettings {
+        blogname: clip(f.trimmed("blogname"), 200),
+        blogdescription: clip(f.trimmed("blogdescription"), 500),
+        posts_per_page: f.trimmed("posts_per_page"),
+        permalink_structure: f.trimmed("permalink_structure"),
+        show_on_front: f.get("show_on_front"),
+        page_on_front: f.trimmed("page_on_front"),
+    }
+    let errors: Vec<str> = []
+    let per_page: i64 = 0
+    if parse_decimal(s.posts_per_page) is .Some(n) && n >= 1 && n <= 100 { per_page = n.to_i64() } else { errors.push("Posts per page must be a number from 1 to 100.") }
+    if permalink_problem(s.permalink_structure) is .Some(m) { errors.push(m) }
+    if s.show_on_front != "posts" && s.show_on_front != "page" { errors.push("Choose what the front page shows.") }
+    let front_id: i64 = 0
+    if s.page_on_front != "0" && !s.page_on_front.is_empty() {
+        let valid: bool = if parse_id(s.page_on_front) is .Some(pid) {
+            front_id = pid
+            bloodpress.core.post(pid)? is .Some(p) && p.kind == "page" && p.status == "publish"
+        } else { false }
+        if !valid { errors.push("The static front page must be a published page.") }
+    }
+    if s.show_on_front == "page" && front_id == 0 { errors.push("Choose the static front page.") }
+    if !errors.is_empty() { return settings_page(auth, s, "", errors, 422)? }
+    bloodpress.core.set_option("blogname", s.blogname)?
+    bloodpress.core.set_option("blogdescription", s.blogdescription)?
+    bloodpress.core.set_option("posts_per_page", "$per_page")?
+    bloodpress.core.set_option("permalink_structure", s.permalink_structure)?
+    bloodpress.core.set_option("show_on_front", s.show_on_front)?
+    bloodpress.core.set_option("page_on_front", "$front_id")?
+    redirect(admin_url("/settings?msg=saved"))
+}

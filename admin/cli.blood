@@ -1,0 +1,23 @@
+/// Helpers the `bloodpress` binary exposes on the command line for bootstrapping and recovery.
+namespace bloodpress.admin
+
+/// Creates a user with a fresh Argon2id password hash and returns its id. Fails `UserError` on an
+/// invalid or taken login, an invalid email, an unknown role or a weak password.
+pub fn create_user(user: NewUser) -> i64
+    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    fails { UserError, sql.Error }
+{
+    insert_user(user, HashParams {})?
+}
+
+/// Replaces the password of the user `login` (useful for imported accounts whose hash format is
+/// not supported) and signs out all of their sessions.
+pub fn set_password(login: str, password: str) needs { sql.Db, std.sys.Random } fails { UserError, sql.Error } {
+    set_password_with(login, password, HashParams {})?
+}
+
+/// `set_password` with explicit Argon2id parameters.
+pub fn set_password_with(login: str, password: str, params: HashParams) needs { sql.Db, std.sys.Random } fails { UserError, sql.Error } {
+    let .Some(user) = bloodpress.core.user_by_login(login.trim())? else { fail UserError { message: "No user with that login." } }
+    replace_password(user.id, password, params)?
+}
