@@ -1,0 +1,784 @@
+/// Reads mysqldump / mariadb-dump output: `CREATE TABLE` column order and `INSERT ... VALUES`
+/// rows with MySQL literal unescaping. `scan` validates the whole dump in one pass and indexes
+/// each table's INSERT statements by byte span; `RowCursor` then decodes one table's rows one at
+/// a time, so memory holds the source bytes plus a single decoded row.
+namespace bloodpress.importer
+
+/// One literal from an INSERT row.
+@derive(Eq, Show)
+pub enum Value {
+    Null
+    /// An unquoted numeric literal exactly as written (`-12`, `3.50`, `1e5`).
+    Number(str)
+    /// A quoted string that is valid UTF-8, unescaped.
+    Text(str)
+    /// A hex or bit literal, a `_binary` string, or a quoted string that is not valid UTF-8.
+    Binary(Vec<u8>)
+}
+
+/// The value as text: `""` for NULL, the literal for numbers, lossy UTF-8 for binary.
+pub fn Value.to_text(v: Value) -> str {
+    match v {
+        .Null => "",
+        .Number(n) => n.clone(),
+        .Text(t) => t.clone(),
+        .Binary(b) => std.text.from_utf8_lossy(b),
+    }
+}
+
+/// The value as an integer: numbers and numeric text parse, anything else is 0.
+pub fn Value.to_i64(v: Value) -> i64 {
+    match v {
+        .Number(n) => std.num.parse_i64(n) ?? 0,
+        .Text(t) => std.num.parse_i64(t.trim()) ?? 0,
+        .Null | .Binary(_) => 0,
+    }
+}
+
+/// What kind of malformation a `DumpError` reports.
+@derive(Copy, Eq, Show)
+pub enum DumpFault {
+    UnterminatedString
+    UnterminatedComment
+    UnterminatedIdentifier
+    UnexpectedToken
+    BadLiteral
+    ColumnCountMismatch
+    UnknownTable
+    UnknownColumn
+}
+
+/// Malformed dump input: `at` is the byte offset where reading stopped.
+@derive(Eq, Show)
+pub struct DumpError {
+    pub at: u64
+    pub fault: DumpFault
+    pub detail: str
+}
+
+pub fn DumpError.message(e: DumpError) -> str {
+    "malformed dump at byte ${e.at}: ${e.detail}"
+}
+
+/// One `INSERT` statement: its row list spans `from..to` (`to` is the closing `;` or the end
+/// of input) and `slots[i]` is the table column the i-th value of every row fills.
+pub struct InsertSpan {
+    pub from: u64
+    pub to: u64
+    pub slots: Vec<u64>
+}
+
+/// A table seen in the dump, with its columns in declaration order.
+pub struct Table {
+    pub name: str
+    pub columns: Vec<str>
+    /// Whether a CREATE TABLE fixed the columns; otherwise INSERT column lists define them.
+    pub declared: bool
+    /// Rows counted across every INSERT for this table.
+    pub rows: u64
+    pub inserts: Vec<InsertSpan>
+}
+
+/// A validated, indexed dump. Rows are decoded on demand through `Dump.cursor`.
+pub struct Dump {
+    pub src: Vec<u8>
+    pub tables: Vec<Table>
+}
+
+/// The index of table `name`, if the dump declares or fills it.
+pub fn Dump.find(d: Dump, name: str) -> Option<u64> {
+    for i in 0..d.tables.len() {
+        if d.tables[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Dump.has(d: Dump, name: str) -> bool {
+    d.find(name) is .Some(_)
+}
+
+/// The position of `column` in table `table`'s rows.
+pub fn Dump.column(d: Dump, table: str, column: str) -> Option<u64> {
+    let .Some(t) = d.find(table) else { return .None }
+    let cols = d.tables[t].columns.view_of()
+    for i in 0..cols.len() {
+        if cols[i] == column { return .Some(i) }
+    }
+    .None
+}
+
+/// Rows counted for `table` during the scan (0 when absent).
+pub fn Dump.row_count(d: Dump, table: str) -> u64 {
+    if d.find(table) is .Some(t) { d.tables[t].rows } else { 0 }
+}
+
+/// A cursor over `table`'s rows; an absent table yields no rows.
+pub fn Dump.cursor(d: Dump, table: str) -> RowCursor {
+    let index = d.find(table) ?? std.u64.MAX
+    RowCursor { table: index }
+}
+
+/// Pull-style row visitor over one table. Each `next` decodes exactly one row.
+pub struct RowCursor {
+    pub table: u64
+    priv span: u64 = 0
+    priv pos: u64 = 0
+    priv started: bool = false
+    priv first: bool = true
+    priv scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// The next row in column order, or `None` after the last one.
+pub fn RowCursor.next(mut c: RowCursor, d: Dump) -> Option<Vec<Value>> fails { DumpError } {
+    if c.table >= d.tables.len() { return .None }
+    let ncols = d.tables[c.table].columns.len()
+    while c.span < d.tables[c.table].inserts.len() {
+        let to = d.tables[c.table].inserts[c.span].to
+        if !c.started {
+            c.pos = d.tables[c.table].inserts[c.span].from
+            c.started = true
+            c.first = true
+        }
+        let pos = c.pos
+        skip_trivia(d.src, mut pos, to)?
+        if pos >= to {
+            c.span += 1
+            c.started = false
+            continue
+        }
+        if !c.first {
+            if d.src[pos] != ',' { fail unexpected(d.src, pos, "`,` between rows") }
+            pos += 1
+            skip_trivia(d.src, mut pos, to)?
+        }
+        c.first = false
+        let row = read_row(d.src, mut pos, to, d.tables[c.table].inserts[c.span].slots, ncols, true, mut c.scratch)?
+        c.pos = pos
+        return .Some(row)
+    }
+    .None
+}
+
+/// Validates `src` and indexes every table's columns and INSERT statements.
+pub fn scan(move src: Vec<u8>) -> Dump fails { DumpError } {
+    let tables: Vec<Table> = []
+    let scratch = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let len = src.len()
+    while pos < len {
+        skip_trivia(src, mut pos, len)?
+        if pos >= len { break }
+        if src[pos] == ';' {
+            pos += 1
+            continue
+        }
+        let start = pos
+        let word_end = bare_word_end(src, pos, len)
+        if is_word(src, pos, word_end, "CREATE") {
+            pos = word_end
+            if scan_create_table(src, mut pos, mut tables)? {
+                continue
+            }
+            pos = start
+        } else if is_word(src, pos, word_end, "INSERT") || is_word(src, pos, word_end, "REPLACE") {
+            pos = word_end
+            scan_insert(src, mut pos, mut tables, mut scratch)?
+            continue
+        }
+        skip_statement(src, mut pos, len)?
+    }
+    Dump { src, tables }
+}
+
+/// After `CREATE`: records a `TABLE` definition and leaves `pos` past its `;`. Returns false
+/// (with `pos` unspecified) when the statement creates something else.
+priv fn scan_create_table(src: [u8], mut pos: u64, mut tables: Vec<Table>) -> bool fails { DumpError } {
+    let len = src.len()
+    skip_trivia(src, mut pos, len)?
+    let w = bare_word_end(src, pos, len)
+    if is_word(src, pos, w, "TEMPORARY") || is_word(src, pos, w, "OR") {
+        return false
+    }
+    if !is_word(src, pos, w, "TABLE") { return false }
+    pos = w
+    skip_trivia(src, mut pos, len)?
+    let w2 = bare_word_end(src, pos, len)
+    if is_word(src, pos, w2, "IF") {
+        pos = w2
+        expect_word(src, mut pos, "NOT")?
+        expect_word(src, mut pos, "EXISTS")?
+        skip_trivia(src, mut pos, len)?
+    }
+    let name = read_qualified_ident(src, mut pos, len)?
+    skip_trivia(src, mut pos, len)?
+    if pos >= len || src[pos] != '(' {
+        skip_statement(src, mut pos, len)?
+        return true
+    }
+    pos += 1
+    let columns: Vec<str> = []
+    loop {
+        skip_trivia(src, mut pos, len)?
+        if pos >= len { fail unexpected(src, pos, "a column definition") }
+        if src[pos] == ')' {
+            pos += 1
+            break
+        }
+        let quoted = src[pos] == '`' || src[pos] == '"'
+        let item_start = pos
+        let ident = read_ident(src, mut pos, len)?
+        if quoted || !is_constraint_keyword(src, item_start, pos) {
+            columns.push(ident)
+        }
+        skip_definition_rest(src, mut pos, len)?
+        if pos < len && src[pos] == ',' { pos += 1 }
+    }
+    skip_statement(src, mut pos, len)?
+    let table = Table { name: name.clone(), columns, declared: true, rows: 0, inserts: [] }
+    let found: Option<u64> = .None
+    for i in 0..tables.len() {
+        if tables[i].name == name { found = .Some(i) }
+    }
+    if found is .Some(i) {
+        tables[i] = table
+    } else {
+        tables.push(table)
+    }
+    true
+}
+
+/// After `INSERT`/`REPLACE`: validates every row, records the statement's span and leaves `pos`
+/// past its `;`.
+priv fn scan_insert(src: [u8], mut pos: u64, mut tables: Vec<Table>, mut scratch: std.bytes.Bytes) fails { DumpError } {
+    let len = src.len()
+    loop {
+        skip_trivia(src, mut pos, len)?
+        let w = bare_word_end(src, pos, len)
+        if is_word(src, pos, w, "LOW_PRIORITY") || is_word(src, pos, w, "DELAYED") || is_word(src, pos, w, "HIGH_PRIORITY") || is_word(src, pos, w, "IGNORE") {
+            pos = w
+            continue
+        }
+        if is_word(src, pos, w, "INTO") { pos = w }
+        break
+    }
+    skip_trivia(src, mut pos, len)?
+    let name_at = pos
+    let name = read_qualified_ident(src, mut pos, len)?
+    skip_trivia(src, mut pos, len)?
+    let listed: Vec<str> = []
+    let has_list = pos < len && src[pos] == '('
+    if has_list {
+        pos += 1
+        loop {
+            skip_trivia(src, mut pos, len)?
+            if pos < len && src[pos] == ')' {
+                pos += 1
+                break
+            }
+            listed.push(read_ident(src, mut pos, len)?)
+            skip_trivia(src, mut pos, len)?
+            if pos < len && src[pos] == ',' {
+                pos += 1
+            } else if pos < len && src[pos] == ')' {
+                pos += 1
+                break
+            } else {
+                fail unexpected(src, pos, "`,` or `)` in the column list")
+            }
+        }
+    }
+    let found: Option<u64> = .None
+    for i in 0..tables.len() {
+        if tables[i].name == name { found = .Some(i) }
+    }
+    let index: u64 = 0
+    if found is .Some(i) {
+        index = i
+    } else {
+        if !has_list {
+            fail DumpError { at: name_at, fault: .UnknownTable, detail: "INSERT into `$name` before its CREATE TABLE and without a column list" }
+        }
+        index = tables.len()
+        tables.push(Table { name: name.clone(), columns: [], declared: false, rows: 0, inserts: [] })
+    }
+    let slots: Vec<u64> = []
+    if has_list {
+        for col in listed {
+            let slot = column_slot(mut tables[index], col, name_at)?
+            slots.push(slot)
+        }
+    } else {
+        for i in 0..tables[index].columns.len() {
+            slots.push(i)
+        }
+    }
+    skip_trivia(src, mut pos, len)?
+    let vw = bare_word_end(src, pos, len)
+    if !is_word(src, pos, vw, "VALUES") && !is_word(src, pos, vw, "VALUE") {
+        fail unexpected(src, pos, "VALUES")
+    }
+    pos = vw
+    let from = pos
+    let ncols = tables[index].columns.len()
+    let rows: u64 = 0
+    loop {
+        skip_trivia(src, mut pos, len)?
+        let _ = read_row(src, mut pos, len, slots, ncols, false, mut scratch)?
+        rows += 1
+        skip_trivia(src, mut pos, len)?
+        if pos >= len { break }
+        if src[pos] == ',' {
+            pos += 1
+            continue
+        }
+        if src[pos] == ';' { break }
+        fail unexpected(src, pos, "`,` or `;` after a row")
+    }
+    let to = pos
+    if pos < len { pos += 1 }
+    tables[index].rows += rows
+    tables[index].inserts.push(InsertSpan { from, to, slots })
+}
+
+/// The column of `t` named `col` (ASCII case-insensitively, as MySQL compares column names).
+/// A table known only from INSERT column lists grows a column; a declared table refuses one.
+priv fn column_slot(mut t: Table, col: str, at: u64) -> u64 fails { DumpError } {
+    for i in 0..t.columns.len() {
+        if std.text.eq_ignore_ascii_case(t.columns[i], col) { return i }
+    }
+    if !t.declared {
+        t.columns.push(col.clone())
+        return t.columns.len() - 1
+    }
+    fail DumpError { at, fault: .UnknownColumn, detail: "column `$col` is not declared by table `${t.name}`" }
+}
+
+/// Reads one parenthesized row at `pos`. With `decode`, returns the values placed by `slots`
+/// into a row of `ncols` columns (unlisted columns stay NULL); without it only validates.
+priv fn read_row(src: [u8], mut pos: u64, to: u64, slots: [u64], ncols: u64, decode: bool, mut scratch: std.bytes.Bytes) -> Vec<Value> fails { DumpError } {
+    if pos >= to || src[pos] != '(' { fail unexpected(src, pos, "`(` starting a row") }
+    let row_at = pos
+    pos += 1
+    let row: Vec<Value> = []
+    if decode {
+        for _ in 0..ncols { row.push(.Null) }
+    }
+    let count: u64 = 0
+    skip_trivia(src, mut pos, to)?
+    if pos < to && src[pos] == ')' && slots.is_empty() {
+        pos += 1
+        return row
+    }
+    loop {
+        skip_trivia(src, mut pos, to)?
+        if count >= slots.len() {
+            fail DumpError { at: pos, fault: .ColumnCountMismatch, detail: "row has more than ${slots.len()} values" }
+        }
+        let v = read_value(src, mut pos, to, decode, mut scratch)?
+        if decode { row[slots[count]] = v }
+        count += 1
+        skip_trivia(src, mut pos, to)?
+        if pos >= to { fail unexpected(src, pos, "`,` or `)` in a row") }
+        if src[pos] == ',' {
+            pos += 1
+            continue
+        }
+        if src[pos] == ')' {
+            pos += 1
+            break
+        }
+        fail unexpected(src, pos, "`,` or `)` in a row")
+    }
+    if count != slots.len() {
+        fail DumpError { at: row_at, fault: .ColumnCountMismatch, detail: "row has $count values, expected ${slots.len()}" }
+    }
+    row
+}
+
+/// Reads one literal at `pos`. Without `decode` it only validates and returns `Null`.
+priv fn read_value(src: [u8], mut pos: u64, to: u64, decode: bool, mut scratch: std.bytes.Bytes) -> Value fails { DumpError } {
+    if pos >= to { fail unexpected(src, pos, "a value") }
+    let c = src[pos]
+    if c == '\'' || c == '"' {
+        return read_quoted(src, mut pos, to, decode, false, mut scratch)?
+    }
+    if c == '0' && pos + 1 < to && (src[pos + 1] == 'x' || src[pos + 1] == 'X') {
+        let start = pos + 2
+        let end = start
+        while end < to && is_hex_digit(src[end]) { end += 1 }
+        if end == start || (end < to && is_ident_byte(src[end])) { fail bad_literal(pos, "hex literal") }
+        pos = end
+        return if decode { .Binary(hex_bytes(src[start..end])) } else { .Null }
+    }
+    if c == '0' && pos + 1 < to && (src[pos + 1] == 'b' || src[pos + 1] == 'B') && pos + 2 < to && (src[pos + 2] == '0' || src[pos + 2] == '1') {
+        let start = pos + 2
+        let end = start
+        while end < to && (src[end] == '0' || src[end] == '1') { end += 1 }
+        if end < to && is_ident_byte(src[end]) { fail bad_literal(pos, "bit literal") }
+        pos = end
+        return if decode { .Binary(bit_bytes(src[start..end])) } else { .Null }
+    }
+    if c == '-' || c == '+' || c == '.' || is_digit(c) {
+        let end = number_end(src, pos, to)
+        if end == pos { fail bad_literal(pos, "number") }
+        let start = pos
+        pos = end
+        if !decode { return .Null }
+        let text = std.text.from_utf8_slice(src[start..end]) catch { std.Malformed { .. } => fail bad_literal(start, "number") }
+        return .Number(text)
+    }
+    if (c == 'x' || c == 'X' || c == 'b' || c == 'B') && pos + 1 < to && src[pos + 1] == '\'' {
+        let quote_at = pos + 1
+        let close = std.bytes.find_byte(src, quote_at + 1, to, '\'')
+        if close >= to { fail DumpError { at: quote_at, fault: .UnterminatedString, detail: "unterminated hex or bit string" } }
+        let digits = src[quote_at + 1..close]
+        let is_hex = c == 'x' || c == 'X'
+        for d in digits {
+            if is_hex && !is_hex_digit(d) || !is_hex && d != '0' && d != '1' { fail bad_literal(pos, "hex or bit string") }
+        }
+        if is_hex && digits.len() % 2 != 0 { fail bad_literal(pos, "hex string with an odd digit count") }
+        pos = close + 1
+        if !decode { return .Null }
+        return if is_hex { .Binary(hex_bytes(digits)) } else { .Binary(bit_bytes(digits)) }
+    }
+    let w = bare_word_end(src, pos, to)
+    if is_word(src, pos, w, "NULL") {
+        pos = w
+        return .Null
+    }
+    if is_word(src, pos, w, "TRUE") {
+        pos = w
+        return if decode { .Number("1") } else { .Null }
+    }
+    if is_word(src, pos, w, "FALSE") {
+        pos = w
+        return if decode { .Number("0") } else { .Null }
+    }
+    if c == '_' && w > pos + 1 {
+        let binary = is_word(src, pos, w, "_BINARY")
+        pos = w
+        skip_trivia(src, mut pos, to)?
+        if pos < to && (src[pos] == '\'' || src[pos] == '"') {
+            return read_quoted(src, mut pos, to, decode, binary, mut scratch)?
+        }
+        let v = read_value(src, mut pos, to, decode, mut scratch)?
+        return v
+    }
+    fail bad_literal(pos, "value")
+}
+
+/// Reads a quoted string at `pos`, applying MySQL escapes (`\0 \' \" \b \n \r \t \Z \\`, `\%`
+/// and `\_` keep their backslash, any other `\x` is `x`) and doubled quotes.
+priv fn read_quoted(src: [u8], mut pos: u64, to: u64, decode: bool, binary: bool, mut scratch: std.bytes.Bytes) -> Value fails { DumpError } {
+    let q = src[pos]
+    let open = pos
+    let start = pos + 1
+    let stop = std.bytes.find_byte2(src, start, to, q, '\\')
+    if stop >= to { fail unterminated_string(open) }
+    if src[stop] == q && !(stop + 1 < to && src[stop + 1] == q) {
+        pos = stop + 1
+        return if decode { bytes_value(src[start..stop], binary) } else { .Null }
+    }
+    scratch.clear()
+    if decode { scratch.push_bytes(src[start..stop]) }
+    let i = stop
+    loop {
+        if i >= to { fail unterminated_string(open) }
+        let b = src[i]
+        if b == '\\' {
+            if i + 1 >= to { fail unterminated_string(open) }
+            if decode { push_escape(mut scratch, src[i + 1]) }
+            i += 2
+        } else if b == q {
+            if i + 1 < to && src[i + 1] == q {
+                if decode { scratch.push_byte(q) }
+                i += 2
+            } else {
+                pos = i + 1
+                break
+            }
+        } else {
+            let next = std.bytes.find_byte2(src, i, to, q, '\\')
+            if decode { scratch.push_bytes(src[i..next]) }
+            i = next
+        }
+    }
+    if decode { bytes_value(scratch.view_of(), binary) } else { .Null }
+}
+
+priv fn push_escape(mut out: std.bytes.Bytes, e: u8) {
+    match e {
+        '0' => out.push_byte(0),
+        'b' => out.push_byte(8),
+        'n' => out.push_byte('\n'),
+        'r' => out.push_byte('\r'),
+        't' => out.push_byte('\t'),
+        'Z' => out.push_byte(26),
+        '%' | '_' => {
+            out.push_byte('\\')
+            out.push_byte(e)
+        }
+        _ => out.push_byte(e),
+    }
+}
+
+/// `Text` when `d` is valid UTF-8 and not marked binary, else `Binary`.
+priv fn bytes_value(d: [u8], binary: bool) -> Value {
+    if !binary {
+        let text = std.text.from_utf8_slice(d) catch { std.Malformed { .. } => return .Binary(copy_bytes(d)) }
+        return .Text(text)
+    }
+    .Binary(copy_bytes(d))
+}
+
+priv fn copy_bytes(d: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(d.len())
+    b.push_bytes(d)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn hex_bytes(digits: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(digits.len() / 2 + 1)
+    let i: u64 = 0
+    if digits.len() % 2 == 1 {
+        out.push_byte(hex_value(digits[0]))
+        i = 1
+    }
+    while i + 1 < digits.len() {
+        out.push_byte(hex_value(digits[i]) * 16 + hex_value(digits[i + 1]))
+        i += 2
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bit_bytes(bits: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let lead = bits.len() % 8
+    let acc: u8 = 0
+    let filled: u64 = if lead == 0 { 8 } else { 8 - lead }
+    for b in bits {
+        acc = acc * 2 + (b - '0')
+        filled += 1
+        if filled == 8 {
+            out.push_byte(acc)
+            acc = 0
+            filled = 0
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn hex_value(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    c - 'A' + 10
+}
+
+/// The end of a numeric literal starting at `pos` (`pos` itself when there is none).
+priv fn number_end(src: [u8], pos: u64, to: u64) -> u64 {
+    let i = pos
+    if i < to && (src[i] == '-' || src[i] == '+') { i += 1 }
+    let digits_start = i
+    while i < to && is_digit(src[i]) { i += 1 }
+    let int_digits = i - digits_start
+    let frac_digits: u64 = 0
+    if i < to && src[i] == '.' {
+        i += 1
+        let frac_start = i
+        while i < to && is_digit(src[i]) { i += 1 }
+        frac_digits = i - frac_start
+    }
+    if int_digits == 0 && frac_digits == 0 { return pos }
+    if i < to && (src[i] == 'e' || src[i] == 'E') {
+        let e = i + 1
+        if e < to && (src[e] == '-' || src[e] == '+') { e += 1 }
+        let exp_start = e
+        while e < to && is_digit(src[e]) { e += 1 }
+        if e == exp_start { return pos }
+        i = e
+    }
+    if i < to && is_ident_byte(src[i]) { return pos }
+    i
+}
+
+/// Skips whitespace and `-- `, `#` and `/* */` comments (including `/*!...*/`) before `to`.
+priv fn skip_trivia(src: [u8], mut pos: u64, to: u64) fails { DumpError } {
+    while pos < to {
+        let c = src[pos]
+        if c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == 11 || c == 12 {
+            pos += 1
+        } else if c == '#' || is_dash_comment(src, pos, to) {
+            pos = std.bytes.find_byte(src, pos, to, '\n')
+        } else if c == '/' && pos + 1 < to && src[pos + 1] == '*' {
+            let close = std.bytes.find(src, pos + 2, to, b"*/")
+            if close >= to { fail DumpError { at: pos, fault: .UnterminatedComment, detail: "unterminated /* comment" } }
+            pos = close + 2
+        } else {
+            return
+        }
+    }
+}
+
+/// `--` followed by whitespace or the end of input starts a comment in MySQL.
+priv fn is_dash_comment(src: [u8], pos: u64, to: u64) -> bool {
+    if pos + 1 >= to || src[pos] != '-' || src[pos + 1] != '-' { return false }
+    if pos + 2 >= to { return true }
+    let n = src[pos + 2]
+    n == ' ' || n == '\t' || n == '\n' || n == '\r'
+}
+
+/// Advances `pos` to the `;` ending the current statement (or `to`), skipping quoted text and
+/// comments.
+priv fn skip_statement(src: [u8], mut pos: u64, to: u64) fails { DumpError } {
+    while pos < to {
+        let c = src[pos]
+        if c == ';' { return }
+        if c == '\'' || c == '"' || c == '`' {
+            pos = quoted_end(src, pos, to)?
+        } else if c == '#' || c == '-' || c == '/' {
+            let before = pos
+            skip_trivia(src, mut pos, to)?
+            if pos == before { pos += 1 }
+        } else {
+            pos += 1
+        }
+    }
+}
+
+/// Skips the rest of a column or index definition up to its `,` or closing `)` at depth zero.
+priv fn skip_definition_rest(src: [u8], mut pos: u64, to: u64) fails { DumpError } {
+    let depth: u64 = 0
+    while pos < to {
+        let c = src[pos]
+        if c == '\'' || c == '"' || c == '`' {
+            pos = quoted_end(src, pos, to)?
+        } else if c == '(' {
+            depth += 1
+            pos += 1
+        } else if c == ')' {
+            if depth == 0 { return }
+            depth -= 1
+            pos += 1
+        } else if c == ',' && depth == 0 {
+            return
+        } else if c == '#' || c == '-' || c == '/' {
+            let before = pos
+            skip_trivia(src, mut pos, to)?
+            if pos == before { pos += 1 }
+        } else {
+            pos += 1
+        }
+    }
+    fail unexpected(src, pos, "`)` closing the table definition")
+}
+
+/// The byte after the quoted span opening at `pos`, honoring backslash escapes (except in
+/// backtick identifiers) and doubled quotes.
+priv fn quoted_end(src: [u8], pos: u64, to: u64) -> u64 fails { DumpError } {
+    let q = src[pos]
+    let i = pos + 1
+    loop {
+        let next = if q == '`' { std.bytes.find_byte(src, i, to, q) } else { std.bytes.find_byte2(src, i, to, q, '\\') }
+        if next >= to {
+            if q == '`' { fail DumpError { at: pos, fault: .UnterminatedIdentifier, detail: "unterminated `identifier`" } }
+            fail unterminated_string(pos)
+        }
+        if src[next] == '\\' {
+            if next + 1 >= to { fail unterminated_string(pos) }
+            i = next + 2
+            continue
+        }
+        if next + 1 < to && src[next + 1] == q {
+            i = next + 2
+            continue
+        }
+        break next + 1
+    }
+}
+
+/// Reads an identifier, `db`.`table` qualified or not, and returns its last part.
+priv fn read_qualified_ident(src: [u8], mut pos: u64, to: u64) -> str fails { DumpError } {
+    let name = read_ident(src, mut pos, to)?
+    while pos < to && src[pos] == '.' {
+        pos += 1
+        name = read_ident(src, mut pos, to)?
+    }
+    name
+}
+
+/// Reads a backtick-quoted, double-quoted or bare identifier.
+priv fn read_ident(src: [u8], mut pos: u64, to: u64) -> str fails { DumpError } {
+    if pos >= to { fail unexpected(src, pos, "an identifier") }
+    let q = src[pos]
+    if q == '`' || q == '"' {
+        let end = quoted_end(src, pos, to)?
+        let raw = src[pos + 1..end - 1]
+        let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail unexpected(src, pos, "a UTF-8 identifier") }
+        pos = end
+        let doubled: str = if q == '`' { "``" } else { "\"\"" }
+        let single: str = if q == '`' { "`" } else { "\"" }
+        return if text.contains(doubled) { text.replace(doubled, single) } else { text }
+    }
+    let end = bare_word_end(src, pos, to)
+    if end == pos { fail unexpected(src, pos, "an identifier") }
+    let text = std.text.from_utf8_slice(src[pos..end]) catch { std.Malformed { .. } => fail unexpected(src, pos, "a UTF-8 identifier") }
+    pos = end
+    text
+}
+
+priv fn expect_word(src: [u8], mut pos: u64, word: str) fails { DumpError } {
+    skip_trivia(src, mut pos, src.len())?
+    let w = bare_word_end(src, pos, src.len())
+    if !is_word(src, pos, w, word) { fail unexpected(src, pos, word) }
+    pos = w
+}
+
+/// Bare keywords that open an index or constraint rather than a column in CREATE TABLE.
+priv fn is_constraint_keyword(src: [u8], from: u64, to: u64) -> bool {
+    is_word(src, from, to, "PRIMARY") || is_word(src, from, to, "KEY") || is_word(src, from, to, "INDEX")
+        || is_word(src, from, to, "UNIQUE") || is_word(src, from, to, "CONSTRAINT") || is_word(src, from, to, "FULLTEXT")
+        || is_word(src, from, to, "SPATIAL") || is_word(src, from, to, "FOREIGN") || is_word(src, from, to, "CHECK")
+        || is_word(src, from, to, "PERIOD")
+}
+
+/// Whether `src[from..to]` equals the upper-case ASCII `word`, ignoring case.
+priv fn is_word(src: [u8], from: u64, to: u64, word: str) -> bool {
+    if to - from != word.len() { return false }
+    for i in 0..word.len() {
+        let c = src[from + i]
+        let upper: u8 = if c >= 'a' && c <= 'z' { c - 32 } else { c }
+        if upper != word.byte(i) { return false }
+    }
+    true
+}
+
+priv fn bare_word_end(src: [u8], pos: u64, to: u64) -> u64 {
+    let i = pos
+    while i < to && is_ident_byte(src[i]) { i += 1 }
+    i
+}
+
+priv fn is_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_digit(c) || c == '_' || c == '$' || c >= 128
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_hex_digit(c: u8) -> bool {
+    is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+priv fn unexpected(src: [u8], at: u64, wanted: str) -> DumpError {
+    let found: str = if at >= src.len() { "end of input" } else { "byte `${std.text.from_utf8_lossy(src[at..at + 1])}`" }
+    DumpError { at, fault: .UnexpectedToken, detail: "expected $wanted, found $found" }
+}
+
+priv fn bad_literal(at: u64, what: str) -> DumpError {
+    DumpError { at, fault: .BadLiteral, detail: "malformed $what" }
+}
+
+priv fn unterminated_string(at: u64) -> DumpError {
+    DumpError { at, fault: .UnterminatedString, detail: "unterminated quoted string" }
+}

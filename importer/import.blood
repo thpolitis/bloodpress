@@ -1,0 +1,634 @@
+/// Maps a scanned WordPress dump into the bloodpress schema through `bloodpress.core` store
+/// functions, inside one write transaction. Tables the mapping does not consume are copied
+/// verbatim into `legacy_<table>` tables (all columns TEXT) for later plugins.
+namespace bloodpress.importer
+
+/// Why an import stopped.
+@derive(Eq, Show)
+pub enum ImportError {
+    Io { path: str, detail: str }
+    Gzip { detail: str }
+    TooLarge { limit: u64 }
+    Dump { error: DumpError }
+    NoWordPressTables
+    MissingTable { table: str }
+    MissingColumn { table: str, column: str }
+    Usage { detail: str }
+    Database { detail: str }
+}
+
+pub fn ImportError.message(e: ImportError) -> str {
+    match e {
+        .Io { path, detail } => "cannot read or write $path: $detail",
+        .Gzip { detail } => "corrupt gzip input: $detail",
+        .TooLarge { limit } => "dump is larger than the $limit-byte limit",
+        .Dump { error } => error.message(),
+        .NoWordPressTables => "no WordPress tables found (expected <prefix>posts and <prefix>options); pass --prefix",
+        .MissingTable { table } => "the dump has no `$table` table",
+        .MissingColumn { table, column } => "table `$table` has no `$column` column",
+        .Usage { detail } => detail.clone(),
+        .Database { detail } => "database error: $detail",
+    }
+}
+
+/// How many rows a mapped table had in the dump and how many the import wrote.
+@derive(Eq, Show)
+pub struct Count {
+    pub name: str
+    pub source: u64
+    pub imported: u64
+}
+
+/// What an import wrote, for the CLI summary and tests.
+@derive(Eq, Show)
+pub struct ImportReport {
+    pub prefix: str = ""
+    pub counts: Vec<Count> = []
+    /// Imported posts per `kind`.
+    pub kinds: Vec<Count> = []
+    /// `legacy_<table>` copies, with their row counts.
+    pub legacy: Vec<Count> = []
+    pub warnings: Vec<str> = []
+    /// Warnings beyond `MAX_WARNINGS` that were counted but not kept.
+    pub dropped_warnings: u64 = 0
+}
+
+priv const MAX_WARNINGS: u64 = 50
+
+priv fn ImportReport.count(mut r: ImportReport, name: str, source: u64, imported: u64) {
+    r.counts.push(Count { name: name.clone(), source, imported })
+}
+
+priv fn ImportReport.warn(mut r: ImportReport, message: str) {
+    if r.warnings.len() < MAX_WARNINGS {
+        r.warnings.push(message.clone())
+    } else {
+        r.dropped_warnings += 1
+    }
+}
+
+/// The WordPress table prefix: `wp_` when `wp_posts` and `wp_options` exist, otherwise the
+/// shortest `<p>` for which both `<p>posts` and `<p>options` exist.
+pub fn detect_prefix(d: Dump) -> Option<str> {
+    let best: Option<str> = .None
+    for t in d.tables {
+        if !t.name.ends_with("posts") { continue }
+        let p: str = t.name[0..t.name.len() - 5].clone()
+        if !d.has("${p}options") { continue }
+        if p == "wp_" { return .Some(p) }
+        let shorter = if best is .Some(b) { p.len() < b.len() } else { true }
+        if shorter { best = .Some(p) }
+    }
+    best
+}
+
+/// Imports `d` into the database in scope: applies core migrations, then writes everything in
+/// one transaction, so a failure leaves no partial content. `prefix` overrides detection; `now`
+/// (UTC `YYYY-MM-DD HH:MM:SS`) becomes the `bp_imported_at` option.
+pub fn import_dump(d: Dump, prefix: Option<str>, now: str) -> ImportReport needs { sql.Db } fails { ImportError } {
+    try {
+        import_dump_raw(d, prefix, now)?
+    } catch {
+        ImportError.Io { path, detail } => fail ImportError.Io { path, detail },
+        ImportError.Gzip { detail } => fail ImportError.Gzip { detail },
+        ImportError.TooLarge { limit } => fail ImportError.TooLarge { limit },
+        ImportError.Dump { error } => fail ImportError.Dump { error },
+        ImportError.NoWordPressTables => fail ImportError.NoWordPressTables,
+        ImportError.MissingTable { table } => fail ImportError.MissingTable { table },
+        ImportError.MissingColumn { table, column } => fail ImportError.MissingColumn { table, column },
+        ImportError.Usage { detail } => fail ImportError.Usage { detail },
+        ImportError.Database { detail } => fail ImportError.Database { detail },
+        e => fail database_error(e),
+    }
+}
+
+/// `e` as an `ImportError.Database`.
+pub fn database_error(e: sql.Error) -> ImportError {
+    ImportError.Database { detail: std.text.show(e) }
+}
+
+priv fn import_dump_raw(d: Dump, prefix: Option<str>, now: str) -> ImportReport needs { sql.Db } fails { ImportError, sql.Error } {
+    let p: str = match prefix {
+        .Some(given) => given.clone(),
+        .None => detect_prefix(d) ?? "",
+    }
+    if p.is_empty() && !d.has("posts") { fail ImportError.NoWordPressTables }
+    if !d.has("${p}posts") { fail ImportError.MissingTable { table: "${p}posts" } }
+    let _ = bloodpress.core.migrate()?
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            import_content(d, p, now)?
+        }
+    }?
+}
+
+priv fn import_content(d: Dump, p: str, now: str) -> ImportReport needs { sql.Db } fails { ImportError, sql.Error } {
+    let report = ImportReport { prefix: p.clone() }
+    import_options(d, p, mut report)?
+    import_users(d, p, mut report)?
+    let terms = import_terms(d, p, mut report)?
+    let posts = import_posts(d, p, mut report)?
+    link_terms(d, p, terms, mut posts, mut report)?
+    import_menus(terms, posts, mut report)?
+    copy_legacy_tables(d, p, mut report)?
+    bloodpress.core.recount_terms()?
+    bloodpress.core.set_option("bp_imported_at", now)?
+    report
+}
+
+/// The position of `column` in `table`, failing when the dump declares the table without it.
+priv fn col(d: Dump, table: str, column: str) -> u64 fails { ImportError } {
+    let .Some(i) = d.column(table, column) else {
+        fail ImportError.MissingColumn { table: table.clone(), column: column.clone() }
+    }
+    i
+}
+
+priv fn next_row(mut c: RowCursor, d: Dump) -> Option<Vec<Value>> fails { ImportError } {
+    c.next(d) catch { e => fail ImportError.Dump { error: e } }
+}
+
+/// WordPress writes unknown dates as `0000-00-00 00:00:00`; bloodpress stores `""`.
+pub fn wp_date(raw: str) -> str {
+    if raw.is_empty() || raw.starts_with("0000-00-00") { "" } else { raw.clone() }
+}
+
+priv fn import_options(d: Dump, p: str, mut report: ImportReport) needs { sql.Db } fails { ImportError, sql.Error } {
+    let table = "${p}options"
+    if !d.has(table) { return }
+    let name_col = col(d, table, "option_name")?
+    let value_col = col(d, table, "option_value")?
+    let imported: u64 = 0
+    let c = d.cursor(table)
+    while next_row(mut c, d)? is .Some(row) {
+        let name = row[name_col].to_text()
+        if name.starts_with("_transient_") || name.starts_with("_site_transient_") || name == "cron" || name == "rewrite_rules" {
+            continue
+        }
+        bloodpress.core.set_option(name, maybe_unserialize(row[value_col].to_text()))?
+        imported += 1
+    }
+    report.count("options", d.row_count(table), imported)
+}
+
+priv fn import_users(d: Dump, p: str, mut report: ImportReport) needs { sql.Db } fails { ImportError, sql.Error } {
+    let users_table = "${p}users"
+    let meta_table = "${p}usermeta"
+    let roles: Map<i64, str> = Map.new()
+    let has_meta = d.has(meta_table)
+    let capabilities_key = "${p}capabilities"
+    if has_meta {
+        let uid = col(d, meta_table, "user_id")?
+        let key = col(d, meta_table, "meta_key")?
+        let value = col(d, meta_table, "meta_value")?
+        let c = d.cursor(meta_table)
+        while next_row(mut c, d)? is .Some(row) {
+            if row[key].to_text() == capabilities_key {
+                roles.insert(row[uid].to_i64(), role_from_capabilities(row[value].to_text()))
+            }
+        }
+    }
+    let user_ids: Set<i64> = Set.new()
+    if d.has(users_table) {
+        let id = col(d, users_table, "ID")?
+        let login = col(d, users_table, "user_login")?
+        let email = col(d, users_table, "user_email")?
+        let display = col(d, users_table, "display_name")?
+        let nicename = col(d, users_table, "user_nicename")?
+        let pass = col(d, users_table, "user_pass")?
+        let registered = col(d, users_table, "user_registered")?
+        let c = d.cursor(users_table)
+        while next_row(mut c, d)? is .Some(row) {
+            let user_id = row[id].to_i64()
+            let user = bloodpress.core.User {
+                id: user_id,
+                login: row[login].to_text(),
+                email: row[email].to_text(),
+                display_name: row[display].to_text(),
+                slug: row[nicename].to_text(),
+                password_hash: row[pass].to_text(),
+                role: roles.lookup(user_id) ?? "subscriber",
+                registered_at: wp_date(row[registered].to_text()),
+            }
+            let saved = try {
+                let _ = bloodpress.core.save_user(user)?
+                true
+            } catch {
+                sql.Error.UniqueViolation => false,
+                e => fail e,
+            }
+            if saved {
+                let _ = user_ids.insert(user_id)
+            } else {
+                report.warn("user $user_id skipped: duplicate login")
+            }
+        }
+        report.count("users", d.row_count(users_table), user_ids.len())
+    }
+    if !has_meta { return }
+    let uid = col(d, meta_table, "user_id")?
+    let key = col(d, meta_table, "meta_key")?
+    let value = col(d, meta_table, "meta_value")?
+    let imported: u64 = 0
+    let c = d.cursor(meta_table)
+    while next_row(mut c, d)? is .Some(row) {
+        let user_id = row[uid].to_i64()
+        let meta_key = row[key].to_text()
+        if !user_ids.contains(user_id) || meta_key == "session_tokens" { continue }
+        let meta_value = maybe_unserialize(row[value].to_text())
+        let _ = sql"INSERT INTO user_meta (user_id, key, value) VALUES ($user_id, $meta_key, $meta_value)".exec()?
+        imported += 1
+    }
+    report.count("user_meta", d.row_count(meta_table), imported)
+}
+
+/// The first role in a serialized `wp_capabilities` array whose flag is true.
+pub fn role_from_capabilities(raw: str) -> str {
+    let caps = unserialize(raw) catch { PhpError { .. } => return "subscriber" }
+    if caps is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if is_truthy(values[i]) { return keys[i].clone() }
+        }
+    }
+    "subscriber"
+}
+
+priv fn is_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Bool { value } => value,
+        .Number { value } => value.text != "0",
+        .Str { value } => !value.is_empty() && value != "0",
+        .Null | .List { .. } | .Object { .. } => false,
+    }
+}
+
+/// Term ids by term_taxonomy_id, the imported terms, and the nav menus (`nav_menu` terms,
+/// which become menus instead of terms).
+pub struct TermMap {
+    pub by_taxonomy_id: Map<i64, i64> = Map.new()
+    pub imported: Set<i64> = Set.new()
+    /// Menu slug by nav_menu term id.
+    pub menus: Map<i64, str> = Map.new()
+}
+
+priv struct TaxonomyRow {
+    taxonomy: str
+    description: str
+    parent_id: i64
+    count: i64
+}
+
+priv fn import_terms(d: Dump, p: str, mut report: ImportReport) -> TermMap needs { sql.Db } fails { ImportError, sql.Error } {
+    let map = TermMap {}
+    let tax_table = "${p}term_taxonomy"
+    let terms_table = "${p}terms"
+    let taxonomies: Map<i64, TaxonomyRow> = Map.new()
+    if d.has(tax_table) {
+        let tt_id = col(d, tax_table, "term_taxonomy_id")?
+        let term_id = col(d, tax_table, "term_id")?
+        let taxonomy = col(d, tax_table, "taxonomy")?
+        let description = col(d, tax_table, "description")?
+        let parent = col(d, tax_table, "parent")?
+        let count = col(d, tax_table, "count")?
+        let c = d.cursor(tax_table)
+        while next_row(mut c, d)? is .Some(row) {
+            let tid = row[term_id].to_i64()
+            if taxonomies.contains(tid) {
+                report.warn("term $tid is shared by several taxonomies; kept the first")
+                continue
+            }
+            map.by_taxonomy_id.insert(row[tt_id].to_i64(), tid)
+            taxonomies.insert(tid, TaxonomyRow {
+                taxonomy: row[taxonomy].to_text(),
+                description: row[description].to_text(),
+                parent_id: row[parent].to_i64(),
+                count: row[count].to_i64(),
+            })
+        }
+    }
+    if d.has(terms_table) {
+        let term_id = col(d, terms_table, "term_id")?
+        let name = col(d, terms_table, "name")?
+        let slug = col(d, terms_table, "slug")?
+        let c = d.cursor(terms_table)
+        while next_row(mut c, d)? is .Some(row) {
+            let tid = row[term_id].to_i64()
+            let .Some(tax) = taxonomies.get_view(tid) else {
+                report.warn("term $tid has no taxonomy row; skipped")
+                continue
+            }
+            if tax.taxonomy == "nav_menu" {
+                map.menus.insert(tid, row[slug].to_text())
+                continue
+            }
+            let term = bloodpress.core.Term {
+                id: tid,
+                taxonomy: tax.taxonomy.clone(),
+                slug: row[slug].to_text(),
+                name: row[name].to_text(),
+                description: tax.description.clone(),
+                parent_id: tax.parent_id,
+                count: tax.count,
+            }
+            let saved = try {
+                let _ = bloodpress.core.save_term(term)?
+                true
+            } catch {
+                sql.Error.UniqueViolation => false,
+                e => fail e,
+            }
+            if saved {
+                let _ = map.imported.insert(tid)
+            } else {
+                report.warn("term $tid skipped: duplicate slug in its taxonomy")
+            }
+        }
+        report.count("terms", d.row_count(terms_table), map.imported.len())
+        report.count("menus", map.menus.len(), map.menus.len())
+    }
+    let meta_table = "${p}termmeta"
+    if d.has(meta_table) {
+        let term_id = col(d, meta_table, "term_id")?
+        let key = col(d, meta_table, "meta_key")?
+        let value = col(d, meta_table, "meta_value")?
+        let imported: u64 = 0
+        let c = d.cursor(meta_table)
+        while next_row(mut c, d)? is .Some(row) {
+            let tid = row[term_id].to_i64()
+            if !map.imported.contains(tid) { continue }
+            let meta_key = row[key].to_text()
+            let meta_value = maybe_unserialize(row[value].to_text())
+            let _ = sql"INSERT INTO term_meta (term_id, key, value) VALUES ($tid, $meta_key, $meta_value)".exec()?
+            imported += 1
+        }
+        report.count("term_meta", d.row_count(meta_table), imported)
+    }
+    map
+}
+
+/// A nav_menu_item post being assembled from its row, its meta and its menu link.
+pub struct MenuDraft {
+    pub id: i64
+    pub title: str
+    pub position: i64
+    pub menu: str = ""
+    pub item_type: str = ""
+    pub object: str = ""
+    pub object_id: i64 = 0
+    pub parent_id: i64 = 0
+    pub url: str = ""
+    pub target: str = ""
+    pub classes: str = ""
+}
+
+/// The kept post ids and the nav menu items found among the posts.
+pub struct PostMap {
+    pub kept: Set<i64> = Set.new()
+    pub menu_items: Vec<MenuDraft> = []
+    /// Index into `menu_items` by post id.
+    pub menu_index: Map<i64, u64> = Map.new()
+}
+
+/// Post types and statuses WordPress keeps only as editor state.
+pub fn is_dropped_post(kind: str, status: str) -> bool {
+    kind == "revision" || kind == "customize_changeset" || kind == "oembed_cache" || status == "auto-draft"
+}
+
+/// Meta keys that only carry editor locks, oEmbed caches or ping queues.
+pub fn is_dropped_post_meta(key: str) -> bool {
+    key == "_edit_lock" || key == "_edit_last" || key == "_encloseme" || key == "_pingme" || key.starts_with("_oembed_")
+}
+
+priv fn import_posts(d: Dump, p: str, mut report: ImportReport) -> PostMap needs { sql.Db } fails { ImportError, sql.Error } {
+    let map = PostMap {}
+    let table = "${p}posts"
+    let id = col(d, table, "ID")?
+    let author = col(d, table, "post_author")?
+    let date = col(d, table, "post_date")?
+    let date_gmt = col(d, table, "post_date_gmt")?
+    let content = col(d, table, "post_content")?
+    let title = col(d, table, "post_title")?
+    let excerpt = col(d, table, "post_excerpt")?
+    let status = col(d, table, "post_status")?
+    let name = col(d, table, "post_name")?
+    let modified_gmt = col(d, table, "post_modified_gmt")?
+    let parent = col(d, table, "post_parent")?
+    let guid = col(d, table, "guid")?
+    let menu_order = col(d, table, "menu_order")?
+    let post_type = col(d, table, "post_type")?
+    let mime = col(d, table, "post_mime_type")?
+    let kinds: Map<str, u64> = Map.new()
+    let c = d.cursor(table)
+    while next_row(mut c, d)? is .Some(row) {
+        let kind = row[post_type].to_text()
+        let post_status = row[status].to_text()
+        if is_dropped_post(kind, post_status) { continue }
+        let post_id = row[id].to_i64()
+        if kind == "nav_menu_item" {
+            map.menu_index.insert(post_id, map.menu_items.len())
+            map.menu_items.push(MenuDraft { id: post_id, title: row[title].to_text(), position: row[menu_order].to_i64() })
+            continue
+        }
+        let post = bloodpress.core.Post {
+            id: post_id,
+            kind: kind.clone(),
+            status: post_status,
+            slug: row[name].to_text(),
+            title: row[title].to_text(),
+            content: row[content].to_text(),
+            excerpt: row[excerpt].to_text(),
+            author_id: row[author].to_i64(),
+            parent_id: row[parent].to_i64(),
+            menu_order: row[menu_order].to_i64(),
+            mime_type: row[mime].to_text(),
+            guid: row[guid].to_text(),
+            published_at: wp_date(row[date_gmt].to_text()),
+            published_local: wp_date(row[date].to_text()),
+            modified_at: wp_date(row[modified_gmt].to_text()),
+        }
+        let _ = bloodpress.core.save_post(post)?
+        let _ = map.kept.insert(post_id)
+        let seen = kinds.lookup(kind) ?? 0
+        kinds.insert(kind, seen + 1)
+    }
+    report.count("posts", d.row_count(table), map.kept.len())
+    kinds.for_each { k, n => report.kinds.push(Count { name: k.clone(), source: n, imported: n }) }
+    let meta_table = "${p}postmeta"
+    if !d.has(meta_table) { return map }
+    let post_col = col(d, meta_table, "post_id")?
+    let key_col = col(d, meta_table, "meta_key")?
+    let value_col = col(d, meta_table, "meta_value")?
+    let imported: u64 = 0
+    let mc = d.cursor(meta_table)
+    while next_row(mut mc, d)? is .Some(row) {
+        let post_id = row[post_col].to_i64()
+        let key = row[key_col].to_text()
+        if map.menu_index.lookup(post_id) is .Some(at) {
+            apply_menu_meta(mut map.menu_items[at], key, row[value_col].to_text())
+            continue
+        }
+        if !map.kept.contains(post_id) || is_dropped_post_meta(key) { continue }
+        bloodpress.core.add_post_meta(post_id, key, maybe_unserialize(row[value_col].to_text()))?
+        imported += 1
+    }
+    report.count("post_meta", d.row_count(meta_table), imported)
+    map
+}
+
+priv fn apply_menu_meta(mut item: MenuDraft, key: str, value: str) {
+    match key {
+        "_menu_item_type" => item.item_type = value.clone(),
+        "_menu_item_object" => item.object = value.clone(),
+        "_menu_item_object_id" => item.object_id = std.num.parse_i64(value.trim()) ?? 0,
+        "_menu_item_menu_item_parent" => item.parent_id = std.num.parse_i64(value.trim()) ?? 0,
+        "_menu_item_url" => item.url = value.clone(),
+        "_menu_item_target" => item.target = value.clone(),
+        "_menu_item_classes" => item.classes = menu_classes(value),
+        _ => {}
+    }
+}
+
+/// A serialized `_menu_item_classes` array as space-separated class names.
+pub fn menu_classes(raw: str) -> str {
+    let parsed = unserialize(raw) catch { PhpError { .. } => return raw.trim() }
+    let names: Vec<str> = []
+    match parsed {
+        .List { items } => {
+            for i in 0..items.len() {
+                if items[i] is .Str { value } && !value.trim().is_empty() { names.push(value.trim()) }
+            }
+        }
+        .Object { values, .. } => {
+            for i in 0..values.len() {
+                if values[i] is .Str { value } && !value.trim().is_empty() { names.push(value.trim()) }
+            }
+        }
+        .Str { value } => names.push(value.trim()),
+        _ => {}
+    }
+    std.text.join(names, " ")
+}
+
+priv fn link_terms(d: Dump, p: str, terms: TermMap, mut posts: PostMap, mut report: ImportReport) needs { sql.Db } fails { ImportError, sql.Error } {
+    let table = "${p}term_relationships"
+    if !d.has(table) { return }
+    let object_col = col(d, table, "object_id")?
+    let tt_col = col(d, table, "term_taxonomy_id")?
+    let order_col = col(d, table, "term_order")?
+    let linked: u64 = 0
+    let c = d.cursor(table)
+    while next_row(mut c, d)? is .Some(row) {
+        let object_id = row[object_col].to_i64()
+        let .Some(term_id) = terms.by_taxonomy_id.lookup(row[tt_col].to_i64()) else { continue }
+        if terms.menus.get_view(term_id) is .Some(slug) {
+            if posts.menu_index.lookup(object_id) is .Some(at) { posts.menu_items[at].menu = slug.to_owned() }
+            continue
+        }
+        if !terms.imported.contains(term_id) || !posts.kept.contains(object_id) { continue }
+        let position = row[order_col].to_i64()
+        linked += sql"INSERT OR IGNORE INTO post_terms (post_id, term_id, position) VALUES ($object_id, $term_id, $position)".exec()?.to_u64()
+    }
+    report.count("post_terms", d.row_count(table), linked)
+}
+
+priv fn import_menus(terms: TermMap, posts: PostMap, mut report: ImportReport) needs { sql.Db } fails { sql.Error } {
+    let saved: u64 = 0
+    for draft in posts.menu_items {
+        if draft.menu.is_empty() {
+            report.warn("menu item ${draft.id} belongs to no menu; skipped")
+            continue
+        }
+        let kind: str = if !draft.object.is_empty() { draft.object.clone() } else if draft.item_type.is_empty() { "custom" } else { draft.item_type.clone() }
+        let item = bloodpress.core.MenuItem {
+            id: draft.id,
+            menu: draft.menu.clone(),
+            parent_id: draft.parent_id,
+            position: draft.position,
+            title: draft.title.clone(),
+            url: if draft.item_type == "custom" || kind == "custom" { draft.url.clone() } else { "" },
+            object_kind: kind,
+            object_id: draft.object_id,
+            target: draft.target.clone(),
+            classes: draft.classes.clone(),
+        }
+        let _ = bloodpress.core.save_menu_item(item)?
+        saved += 1
+    }
+    report.count("menu_items", posts.menu_items.len(), saved)
+    let locations = import_menu_locations(terms, mut report)?
+    report.count("menu_locations", locations, locations)
+}
+
+/// Assigns menus to theme locations from `theme_mods_<stylesheet>`'s `nav_menu_locations`.
+priv fn import_menu_locations(terms: TermMap, mut report: ImportReport) -> u64 needs { sql.Db } fails { sql.Error } {
+    let stylesheet = bloodpress.core.option_or("stylesheet", "")?
+    if stylesheet.is_empty() { return 0 }
+    let .Some(mods_json) = bloodpress.core.option("theme_mods_$stylesheet")? else { return 0 }
+    let mods = std.json.Value.parse(mods_json) catch { std.json.Bad { .. } => return 0 }
+    let .Some(locations) = mods.get_view("nav_menu_locations") else { return 0 }
+    let assigned: u64 = 0
+    if locations is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let term_id: i64 = values[i].as_i64() ?? 0
+            if terms.menus.get_view(term_id) is .Some(slug) {
+                bloodpress.core.set_menu_location(keys[i], slug)?
+                assigned += 1
+            } else {
+                report.warn("menu location `${keys[i]}` names unknown menu $term_id")
+            }
+        }
+    }
+    assigned
+}
+
+/// Tables `import_content` maps; every other table is copied to `legacy_<table>`.
+pub fn is_mapped_table(name: str, p: str) -> bool {
+    let mapped: Vec<str> = ["options", "users", "usermeta", "terms", "term_taxonomy", "termmeta", "term_relationships", "posts", "postmeta"]
+    for m in mapped {
+        if name == "$p$m" { return true }
+    }
+    false
+}
+
+priv fn copy_legacy_tables(d: Dump, p: str, mut report: ImportReport) needs { sql.Db } fails { ImportError, sql.Error } {
+    for t in d.tables {
+        if is_mapped_table(t.name, p) || t.columns.is_empty() { continue }
+        let copied = copy_legacy_table(d, t.name)?
+        report.legacy.push(Count { name: "legacy_${t.name}", source: t.rows, imported: copied })
+    }
+}
+
+/// Creates `legacy_<table>` with the dump's column names (all TEXT) and copies every row,
+/// keeping NULLs and storing binary values as BLOBs.
+priv fn copy_legacy_table(d: Dump, table: str) -> u64 needs { sql.Db } fails { ImportError, sql.Error } {
+    let target = sql.ident("legacy_$table")
+    let .Some(index) = d.find(table) else { return 0 }
+    let defs: Vec<sql.Query> = []
+    let names: Vec<sql.Query> = []
+    let marks: Vec<str> = []
+    for c in d.tables[index].columns {
+        defs.push(sql"${sql.ident(c)} TEXT")
+        names.push(sql.ident(c))
+        marks.push("?")
+    }
+    let _ = sql"DROP TABLE IF EXISTS $target".exec()?
+    let _ = sql"CREATE TABLE $target (${sql.join_queries(defs, ", ")})".exec()?
+    let insert = sql"INSERT INTO $target (${sql.join_queries(names, ", ")}) VALUES (${sql.frag(std.text.join(marks, ", "))})".prepare()?
+    let copied: u64 = 0
+    let params: Vec<sql.Val> = []
+    let c = d.cursor(table)
+    while next_row(mut c, d)? is .Some(row) {
+        params.clear()
+        for v in row {
+            params.push(match v {
+                .Null => sql.null(),
+                .Number(n) => sql.text(n),
+                .Text(s) => sql.text(s),
+                .Binary(b) => sql.bytes(b),
+            })
+        }
+        let _ = insert.exec(params)?
+        copied += 1
+    }
+    copied
+}

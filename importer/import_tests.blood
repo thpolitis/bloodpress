@@ -1,0 +1,282 @@
+namespace bloodpress.importer
+
+priv const FIXTURE: str = """
+    -- MariaDB dump 10.19
+    /*!40101 SET NAMES utf8mb4 */;
+    CREATE TABLE `wp_options` (
+      `option_id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+      `option_name` varchar(191) NOT NULL DEFAULT '',
+      `option_value` longtext NOT NULL,
+      `autoload` varchar(20) NOT NULL DEFAULT 'yes',
+      PRIMARY KEY (`option_id`)
+    ) ENGINE=InnoDB;
+    INSERT INTO `wp_options` VALUES
+    (1,'siteurl','https://example.com','on'),
+    (2,'cron','a:0:{}','on'),
+    (3,'_transient_x','1','off'),
+    (4,'stylesheet','aurora','on'),
+    (5,'theme_mods_aurora','a:2:{s:18:\\"nav_menu_locations\\";a:2:{s:7:\\"primary\\";i:41;s:6:\\"footer\\";i:99;}s:18:\\"custom_css_post_id\\";i:-1;}','on'),
+    (6,'rewrite_rules','a:0:{}','on'),
+    (7,'blogname','It\\'s Aurora','on');
+    CREATE TABLE `wp_users` (
+      `ID` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+      `user_login` varchar(60) NOT NULL DEFAULT '',
+      `user_pass` varchar(255) NOT NULL DEFAULT '',
+      `user_nicename` varchar(50) NOT NULL DEFAULT '',
+      `user_email` varchar(100) NOT NULL DEFAULT '',
+      `user_url` varchar(100) NOT NULL DEFAULT '',
+      `user_registered` datetime NOT NULL DEFAULT '0000-00-00 00:00:00',
+      `user_activation_key` varchar(255) NOT NULL DEFAULT '',
+      `user_status` int(11) NOT NULL DEFAULT 0,
+      `display_name` varchar(250) NOT NULL DEFAULT '',
+      PRIMARY KEY (`ID`)
+    );
+    INSERT INTO `wp_users` VALUES (1,'admin','$$P$$Bhash','admin','a@example.com','','2020-01-02 03:04:05','',0,'Admin'),(2,'ed','$$wp$$2y$$10$$x','ed-itor','e@example.com','','0000-00-00 00:00:00','',0,'Ed');
+    CREATE TABLE `wp_usermeta` (`umeta_id` bigint(20), `user_id` bigint(20), `meta_key` varchar(255), `meta_value` longtext);
+    INSERT INTO `wp_usermeta` VALUES (1,1,'wp_capabilities','a:1:{s:13:\\"administrator\\";b:1;}'),(2,2,'wp_capabilities','a:2:{s:6:\\"author\\";b:0;s:6:\\"editor\\";b:1;}'),(3,1,'session_tokens','a:0:{}'),(4,1,'nickname','admin'),(5,9,'nickname','ghost');
+    CREATE TABLE `wp_term_taxonomy` (`term_taxonomy_id` bigint(20), `term_id` bigint(20), `taxonomy` varchar(32), `description` longtext, `parent` bigint(20), `count` bigint(20));
+    INSERT INTO `wp_term_taxonomy` VALUES (101,3,'category','World news',0,5),(102,4,'post_tag','',0,1),(103,41,'nav_menu','',0,2),(104,5,'category','',3,0);
+    CREATE TABLE `wp_terms` (`term_id` bigint(20), `name` varchar(200), `slug` varchar(200), `term_group` bigint(10));
+    INSERT INTO `wp_terms` VALUES (3,'World','world',0),(4,'Sports','sports',0),(41,'Main Menu','main-menu',0),(5,'Science','science',0),(77,'Orphan','orphan',0);
+    CREATE TABLE `wp_termmeta` (`meta_id` bigint(20), `term_id` bigint(20), `meta_key` varchar(255), `meta_value` longtext);
+    INSERT INTO `wp_termmeta` VALUES (1,3,'color','red'),(2,3,'color','blue'),(3,41,'x','y');
+    CREATE TABLE `wp_posts` (
+      `ID` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+      `post_author` bigint(20) unsigned NOT NULL DEFAULT 0,
+      `post_date` datetime NOT NULL DEFAULT '0000-00-00 00:00:00',
+      `post_date_gmt` datetime NOT NULL DEFAULT '0000-00-00 00:00:00',
+      `post_content` longtext NOT NULL,
+      `post_title` text NOT NULL,
+      `post_excerpt` text NOT NULL,
+      `post_status` varchar(20) NOT NULL DEFAULT 'publish',
+      `comment_status` varchar(20) NOT NULL DEFAULT 'open',
+      `ping_status` varchar(20) NOT NULL DEFAULT 'open',
+      `post_password` varchar(255) NOT NULL DEFAULT '',
+      `post_name` varchar(200) NOT NULL DEFAULT '',
+      `to_ping` text NOT NULL,
+      `pinged` text NOT NULL,
+      `post_modified` datetime NOT NULL DEFAULT '0000-00-00 00:00:00',
+      `post_modified_gmt` datetime NOT NULL DEFAULT '0000-00-00 00:00:00',
+      `post_content_filtered` longtext NOT NULL,
+      `post_parent` bigint(20) unsigned NOT NULL DEFAULT 0,
+      `guid` varchar(255) NOT NULL DEFAULT '',
+      `menu_order` int(11) NOT NULL DEFAULT 0,
+      `post_type` varchar(20) NOT NULL DEFAULT 'post',
+      `post_mime_type` varchar(100) NOT NULL DEFAULT '',
+      `comment_count` bigint(20) NOT NULL DEFAULT 0,
+      PRIMARY KEY (`ID`)
+    );
+    INSERT INTO `wp_posts` VALUES
+    (10,1,'2026-03-01 11:00:00','2026-03-01 10:00:00','<p>Hi, \\'world\\' (1)</p>','First, post','','publish','open','open','','first-post','','','2026-03-02 11:00:00','2026-03-02 10:00:00','',0,'https://example.com/?p=10',0,'post','',0),
+    (11,1,'2026-03-01 11:00:00','2026-03-01 10:00:00','','img','','inherit','open','closed','','img','','','2026-03-01 11:00:00','2026-03-01 10:00:00','',10,'https://example.com/img.jpg',0,'attachment','image/jpeg',0),
+    (12,1,'2026-03-01 11:00:00','2026-03-01 10:00:00','rev','First','','inherit','closed','closed','','10-revision-v1','','','2026-03-01 11:00:00','2026-03-01 10:00:00','',10,'',0,'revision','',0),
+    (13,1,'2026-03-01 11:00:00','0000-00-00 00:00:00','','Auto Draft','','auto-draft','open','open','','','','','2026-03-01 11:00:00','0000-00-00 00:00:00','',0,'',0,'post','',0),
+    (14,2,'2026-02-01 11:00:00','2026-02-01 10:00:00','About','About','','publish','closed','closed','','about','','','2026-02-01 11:00:00','2026-02-01 10:00:00','',0,'',3,'page','',0),
+    (20,1,'2026-03-05 10:14:04','2026-03-05 10:14:04','','WORLD','','publish','closed','closed','','world-2','','','2026-03-05 10:14:04','2026-03-05 10:14:04','',0,'',1,'nav_menu_item','',0),
+    (21,1,'2026-03-05 10:14:04','2026-03-05 10:14:04','',' ','','publish','closed','closed','','21','','','2026-03-05 10:14:04','2026-03-05 10:14:04','',0,'',2,'nav_menu_item','',0),
+    (22,1,'2026-03-05 10:14:04','2026-03-05 10:14:04','','Shop','','publish','closed','closed','','shop','','','2026-03-05 10:14:04','2026-03-05 10:14:04','',0,'',3,'nav_menu_item','',0),
+    (23,1,'2026-03-05 10:14:04','2026-03-05 10:14:04','','Lost','','publish','closed','closed','','lost','','','2026-03-05 10:14:04','2026-03-05 10:14:04','',0,'',4,'nav_menu_item','',0);
+    CREATE TABLE `wp_postmeta` (`meta_id` bigint(20), `post_id` bigint(20), `meta_key` varchar(255), `meta_value` longtext);
+    INSERT INTO `wp_postmeta` VALUES
+    (1,10,'_edit_lock','1:1'),(2,10,'_thumbnail_id','11'),(3,11,'_wp_attachment_metadata','a:2:{s:5:\\"width\\";i:800;s:4:\\"file\\";s:7:\\"img.jpg\\";}'),
+    (4,12,'_x','rev'),(5,10,'_oembed_abc','<iframe>'),(6,10,'_oembed_time_abc','1'),(7,10,'subtitle',NULL),
+    (8,20,'_menu_item_type','taxonomy'),(9,20,'_menu_item_object','category'),(10,20,'_menu_item_object_id','3'),(11,20,'_menu_item_menu_item_parent','0'),(12,20,'_menu_item_classes','a:2:{i:0;s:3:\\"big\\";i:1;s:0:\\"\\";}'),(13,20,'_menu_item_url',''),
+    (14,21,'_menu_item_type','post_type'),(15,21,'_menu_item_object','page'),(16,21,'_menu_item_object_id','14'),(17,21,'_menu_item_menu_item_parent','20'),
+    (18,22,'_menu_item_type','custom'),(19,22,'_menu_item_object','custom'),(20,22,'_menu_item_url','https://shop.example.com'),(21,22,'_menu_item_target','_blank'),(22,22,'_menu_item_classes','a:1:{i:0;s:0:\\"\\";}');
+    CREATE TABLE `wp_term_relationships` (`object_id` bigint(20), `term_taxonomy_id` bigint(20), `term_order` int(11));
+    INSERT INTO `wp_term_relationships` VALUES (10,101,0),(10,102,2),(10,104,1),(12,101,0),(20,103,0),(21,103,0),(22,103,0),(999,101,0);
+    CREATE TABLE `wp_plugin_scores` (`id` bigint(20), `post_id` bigint(20), `term_id` bigint(20), `taxonomy` varchar(32), `blog_id` bigint(20), `created_at` datetime, `updated_at` datetime);
+    INSERT INTO `wp_plugin_scores` VALUES (1,10,5,'category',1,NULL,NULL),(2,10,4,'post_tag',1,NULL,NULL),(3,12,3,'category',1,NULL,NULL);
+    CREATE TABLE `wp_plugin_links` (`ID` bigint(20), `from` bigint(20), `to` bigint(20), `type` varchar(44));
+    CREATE TABLE `plugin_media` (`ID` bigint(20), `featured_url` longtext, `blob` blob);
+    INSERT INTO `plugin_media` VALUES (10,'https://youtu.be/x',NULL),(11,NULL,0xCAFE);
+    """
+
+priv fn imported_fixture() -> ImportReport needs { sql.Db } fails { ImportError } {
+    let d = scan(std.bytes.of_str(FIXTURE)) catch { e => fail ImportError.Dump { error: e } }
+    import_dump(d, .None, "2026-12-24 12:00:00")?
+}
+
+priv fn count_of(r: ImportReport, name: str) -> u64 {
+    for c in r.counts {
+        if c.name == name { return c.imported }
+    }
+    std.u64.MAX
+}
+
+test "detects the table prefix" {
+    let d = scan(std.bytes.of_str("CREATE TABLE `hm_posts` (`ID` int); CREATE TABLE `hm_options` (`x` int); CREATE TABLE `zz_posts` (`ID` int);"))?
+    assert detect_prefix(d) == .Some("hm_")
+    let none = scan(std.bytes.of_str("CREATE TABLE `posts_x` (`ID` int);"))?
+    assert detect_prefix(none) is .None
+}
+
+test "options skip transients, cron and rewrite rules and unserialize values" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let r = imported_fixture()?
+        assert r.prefix == "wp_"
+        assert count_of(r, "options") == 4
+        assert bloodpress.core.option("cron")? is .None
+        assert bloodpress.core.option("_transient_x")? is .None
+        assert bloodpress.core.option("rewrite_rules")? is .None
+        assert bloodpress.core.option("blogname")? == .Some("It's Aurora")
+        assert bloodpress.core.option("theme_mods_aurora")? == .Some("{\"nav_menu_locations\":{\"primary\":41,\"footer\":99},\"custom_css_post_id\":-1}")
+        assert bloodpress.core.option("bp_imported_at")? == .Some("2026-12-24 12:00:00")
+    }
+}
+
+test "users keep hashes and take roles from capabilities" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let r = imported_fixture()?
+        assert count_of(r, "users") == 2
+        assert bloodpress.core.user(1)? is .Some(u) && u.role == "administrator" && u.password_hash == "$$P$$Bhash" && u.registered_at == "2020-01-02 03:04:05"
+        assert bloodpress.core.user(2)? is .Some(u) && u.role == "editor" && u.slug == "ed-itor" && u.registered_at == ""
+        assert bloodpress.core.user_meta(1, "nickname")? == .Some("admin")
+        assert bloodpress.core.user_meta(1, "session_tokens")? is .None
+        assert bloodpress.core.user_meta(1, "wp_capabilities")? == .Some("{\"administrator\":true}")
+        assert count_of(r, "user_meta") == 3
+    }
+}
+
+test "posts drop revisions and auto-drafts, map columns and zero dates" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let r = imported_fixture()?
+        assert count_of(r, "posts") == 3
+        assert bloodpress.core.post(12)? is .None
+        assert bloodpress.core.post(13)? is .None
+        assert bloodpress.core.post(20)? is .None
+        assert bloodpress.core.post(10)? is .Some(p) && p.title == "First, post" && p.content == "<p>Hi, 'world' (1)</p>" && p.slug == "first-post" && p.published_at == "2026-03-01 10:00:00" && p.published_local == "2026-03-01 11:00:00" && p.modified_at == "2026-03-02 10:00:00" && p.guid == "https://example.com/?p=10"
+        assert bloodpress.core.post(11)? is .Some(a) && a.kind == "attachment" && a.status == "inherit" && a.parent_id == 10 && a.mime_type == "image/jpeg"
+        assert bloodpress.core.post(14)? is .Some(pg) && pg.kind == "page" && pg.menu_order == 3 && pg.author_id == 2
+        assert r.kinds.len() == 3
+    }
+}
+
+test "post meta skips editor keys and unserializes attachment metadata" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let r = imported_fixture()?
+        assert bloodpress.core.post_meta(10, "_thumbnail_id")? == .Some("11")
+        assert bloodpress.core.post_meta(10, "_edit_lock")? is .None
+        assert bloodpress.core.post_meta(10, "_oembed_abc")? is .None
+        assert bloodpress.core.post_meta(10, "_oembed_time_abc")? is .None
+        assert bloodpress.core.post_meta(10, "subtitle")? == .Some("")
+        assert bloodpress.core.post_meta(11, "_wp_attachment_metadata")? == .Some("{\"width\":800,\"file\":\"img.jpg\"}")
+        assert bloodpress.core.post_meta(12, "_x")? is .None
+        assert count_of(r, "post_meta") == 3
+    }
+}
+
+test "terms join their taxonomy, skip nav menus and keep term order" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let r = imported_fixture()?
+        assert count_of(r, "terms") == 3
+        assert count_of(r, "menus") == 1
+        assert bloodpress.core.term(3)? is .Some(t) && t.taxonomy == "category" && t.slug == "world" && t.description == "World news" && t.count == 1
+        assert bloodpress.core.term(5)? is .Some(k) && k.parent_id == 3
+        assert bloodpress.core.term(41)? is .None
+        assert bloodpress.core.term(77)? is .None
+        let cats = bloodpress.core.post_terms(10, "category")?
+        assert cats.len() == 2 && cats[0].id == 3 && cats[1].id == 5
+        assert bloodpress.core.post_terms(10, "post_tag")?.len() == 1
+        assert count_of(r, "post_terms") == 3
+        let colors = sql"SELECT count(*) FROM term_meta WHERE term_id = 3 AND key = 'color'".scalar<i64>()?
+        assert colors == 2
+        assert count_of(r, "term_meta") == 2
+    }
+}
+
+test "menus come from nav_menu_item posts and theme locations" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let r = imported_fixture()?
+        let items = bloodpress.core.menu_items("main-menu")?
+        assert items.len() == 3
+        assert items[0].id == 20 && items[0].object_kind == "category" && items[0].object_id == 3 && items[0].title == "WORLD" && items[0].classes == "big" && items[0].url == ""
+        assert items[1].id == 21 && items[1].object_kind == "page" && items[1].parent_id == 20 && items[1].title == " "
+        assert items[2].object_kind == "custom" && items[2].url == "https://shop.example.com" && items[2].target == "_blank" && items[2].classes == ""
+        let primary = bloodpress.core.menu_at("primary")?
+        assert primary.len() == 3
+        assert bloodpress.core.menu_at("footer")?.is_empty()
+        assert count_of(r, "menu_items") == 3
+        assert count_of(r, "menu_locations") == 1
+        assert r.warnings.len() > 0
+    }
+}
+
+test "unmapped tables are copied losslessly into legacy tables" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let r = imported_fixture()?
+        assert r.legacy.len() == 3
+        assert r.legacy[0].name == "legacy_wp_plugin_scores" && r.legacy[0].imported == 3
+        assert r.legacy[1].name == "legacy_wp_plugin_links" && r.legacy[1].imported == 0
+        assert r.legacy[2].name == "legacy_plugin_media" && r.legacy[2].imported == 2
+        let url = sql"SELECT featured_url FROM legacy_plugin_media WHERE ID = '10'".scalar<str>()?
+        assert url == "https://youtu.be/x"
+        let nulls = sql"SELECT count(*) FROM legacy_plugin_media WHERE featured_url IS NULL".scalar<i64>()?
+        assert nulls == 1
+        let blob = sql"SELECT \"blob\" FROM legacy_plugin_media WHERE ID = '11'".scalar<Vec<u8>>()?
+        assert blob == [202u8, 254]
+        let ddl = sql"SELECT sql FROM sqlite_master WHERE name = 'legacy_wp_plugin_links'".scalar<str>()?
+        assert ddl.contains("\"ID\" TEXT") && ddl.contains("\"from\" TEXT") && ddl.contains("\"to\" TEXT") && ddl.contains("\"type\" TEXT")
+    }
+}
+
+test "an explicit prefix that does not match fails clearly" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let d = scan(std.bytes.of_str(FIXTURE))?
+        let message = try {
+            let _ = import_dump(d, .Some("xx_"), "now")?
+            ""
+        } catch {
+            e => e.message(),
+        }
+        assert message == "the dump has no `xx_posts` table"
+    }
+}
+
+test "gzip input inflates and corrupt gzip is refused" {
+    let plain = std.bytes.of_str(FIXTURE)
+    let packed = gzip_bytes(plain)
+    assert is_gzip(packed) && !is_gzip(plain)
+    assert gunzip(packed, MAX_DUMP_BYTES)? == plain
+    let truncated = packed.view_of()[0..packed.len() / 2].to_vec()
+    let refused = try {
+        let _ = gunzip(truncated, MAX_DUMP_BYTES)?
+        false
+    } catch {
+        ImportError.Gzip { .. } => true,
+        e => fail e,
+    }
+    assert refused
+    let capped = try {
+        let _ = gunzip(packed, 10)?
+        false
+    } catch {
+        ImportError.TooLarge { .. } => true,
+        e => fail e,
+    }
+    assert capped
+}
+
+/// A single-member gzip stream around raw deflate `data` (RFC 1952).
+priv fn gzip_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [31u8, 139, 8, 0, 0, 0, 0, 0, 0, 255]
+    for b in std.compress.deflate.deflate(data) { out.push(b) }
+    let crc = std.hash.crc32(data)
+    out.push_u32_le(crc)
+    out.push_u32_le(data.len().to_u32())
+    out
+}
+
+test "small mapping rules" {
+    assert wp_date("0000-00-00 00:00:00") == "" && wp_date("") == "" && wp_date("2026-01-02 03:04:05") == "2026-01-02 03:04:05"
+    assert is_dropped_post("revision", "inherit") && is_dropped_post("customize_changeset", "publish") && is_dropped_post("oembed_cache", "publish")
+    assert is_dropped_post("post", "auto-draft") && !is_dropped_post("post", "draft") && !is_dropped_post("nav_menu_item", "publish")
+    assert is_dropped_post_meta("_edit_lock") && is_dropped_post_meta("_oembed_time_x") && is_dropped_post_meta("_pingme") && !is_dropped_post_meta("_thumbnail_id")
+    assert menu_classes("a:3:{i:0;s:0:\"\";i:1;s:3:\"a-b\";i:2;s:4:\" cc \";}") == "a-b cc"
+    assert menu_classes("plain class ") == "plain class"
+    assert role_from_capabilities("a:2:{s:6:\"author\";b:0;s:6:\"editor\";b:1;}") == "editor"
+    assert role_from_capabilities("a:1:{s:6:\"author\";s:1:\"1\";}") == "author"
+    assert role_from_capabilities("a:0:{}") == "subscriber"
+    assert role_from_capabilities("garbage") == "subscriber"
+    assert is_mapped_table("wp_posts", "wp_") && !is_mapped_table("wp_comments", "wp_") && !is_mapped_table("wp_2_posts", "wp_")
+}

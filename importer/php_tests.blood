@@ -1,0 +1,104 @@
+namespace bloodpress.importer
+
+priv fn json_of(php: str) -> str fails { PhpError } {
+    std.json.encode(unserialize(php)?)
+}
+
+test "scalars" {
+    assert json_of("N;")? == "null"
+    assert json_of("b:1;")? == "true"
+    assert json_of("b:0;")? == "false"
+    assert json_of("i:42;")? == "42"
+    assert json_of("i:-7;")? == "-7"
+    assert json_of("i:+3;")? == "3"
+    assert json_of("d:0.5;")? == "0.5"
+    assert json_of("d:-1.0E+25;")? == "-1.0E+25"
+    assert json_of("d:INF;")? == "\"INF\""
+    assert json_of("d:NAN;")? == "\"NAN\""
+    assert json_of("s:5:\"howdy\";")? == "\"howdy\""
+    assert json_of("s:0:\"\";")? == "\"\""
+    assert json_of("E:11:\"Suit:Hearts\";")? == "\"Suit:Hearts\""
+}
+
+test "string lengths count bytes, not characters" {
+    assert json_of("s:2:\"é\";")? == "\"é\""
+    assert json_of("s:4:\"😀\";")? == "\"😀\""
+    assert json_of("s:8:\"日本\";\";")? == "\"日本\\\";\""
+    assert json_of("s:5:\"a\"b;c\";")? == "\"a\\\"b;c\""
+}
+
+test "arrays become lists or objects" {
+    assert json_of("a:0:{}")? == "[]"
+    assert json_of("a:2:{i:0;s:1:\"a\";i:1;s:1:\"b\";}")? == "[\"a\",\"b\"]"
+    assert json_of("a:2:{i:1;s:1:\"a\";i:0;s:1:\"b\";}")? == "{\"1\":\"a\",\"0\":\"b\"}"
+    assert json_of("a:1:{s:13:\"administrator\";b:1;}")? == "{\"administrator\":true}"
+    assert json_of("a:2:{i:0;s:1:\"x\";s:1:\"k\";i:5;}")? == "{\"0\":\"x\",\"k\":5}"
+}
+
+test "nested arrays and objects" {
+    let meta = "a:3:{s:5:\"width\";i:1200;s:5:\"sizes\";a:1:{s:5:\"thumb\";a:2:{s:4:\"file\";s:5:\"t.jpg\";s:5:\"width\";i:150;}}s:10:\"image_meta\";a:1:{s:8:\"keywords\";a:0:{}}}"
+    assert json_of(meta)? == "{\"width\":1200,\"sizes\":{\"thumb\":{\"file\":\"t.jpg\",\"width\":150}},\"image_meta\":{\"keywords\":[]}}"
+    assert json_of("O:8:\"stdClass\":2:{s:1:\"a\";i:1;s:1:\"b\";a:1:{i:0;N;}}")? == "{\"__class\":\"stdClass\",\"a\":1,\"b\":[null]}"
+    assert json_of("O:3:\"Foo\":0:{}")? == "{\"__class\":\"Foo\"}"
+    assert json_of("C:3:\"Bar\":5:{howdy}")? == "{\"__class\":\"Bar\",\"__serialized\":\"howdy\"}"
+}
+
+test "malformed input is refused with an offset" {
+    let cases: Vec<str> = [
+        "", "x", "s:5:\"hi\";", "s:2:\"howdy\";", "s:3:\"é\";", "i:abc;", "i:;", "b:2;",
+        "a:2:{i:0;i:1;}", "a:1:{i:0;i:1;", "a:1:{a:0:{};i:1;}", "i:1", "N", "i:1;x",
+        "r:1;", "s:-1:\"\";", "d:abc;", "i:99999999999999999999;",
+    ]
+    for c in cases {
+        let failed = try {
+            let _ = unserialize(c)?
+            false
+        } catch {
+            PhpError { .. } => true,
+        }
+        assert failed
+    }
+    let at = try {
+        let _ = unserialize("a:1:{i:0;s:9:\"short\";}")?
+        0u64
+    } catch {
+        PhpError { at, .. } => at,
+    }
+    assert at == 14
+}
+
+test "deep nesting is refused instead of overflowing" {
+    let deep: str = ""
+    for _ in 0..200 { deep.push("a:1:{i:0;") }
+    deep.push("N;")
+    for _ in 0..200 { deep.push("}") }
+    assert maybe_unserialize(deep) == deep
+    let ok: str = ""
+    for _ in 0..10 { ok.push("a:1:{i:0;") }
+    ok.push("N;")
+    for _ in 0..10 { ok.push("}") }
+    assert maybe_unserialize(ok) == "[[[[[[[[[[null]]]]]]]]]]"
+}
+
+test "maybe_unserialize keeps everything that is not serialized PHP" {
+    assert maybe_unserialize("howdy") == "howdy"
+    assert maybe_unserialize("") == ""
+    assert maybe_unserialize("a:broken") == "a:broken"
+    assert maybe_unserialize("s:5:\"howdy\"") == "s:5:\"howdy\""
+    assert maybe_unserialize("s:10:\"too short\";") == "s:10:\"too short\";"
+    assert maybe_unserialize("s:3:\"bad\"") == "s:3:\"bad\""
+    assert maybe_unserialize("https://example.com/a:b;") == "https://example.com/a:b;"
+    assert maybe_unserialize("a:1:{s:3:\"key\";s:2:\"é\";}") == "{\"key\":\"é\"}"
+    assert maybe_unserialize("N;") == "null"
+    assert maybe_unserialize("b:0;") == "false"
+}
+
+test "every truncation of a serialized value is refused, never trapped" {
+    let full = "a:3:{s:4:\"name\";s:9:\"Zoë 😀\";i:7;O:8:\"stdClass\":1:{s:1:\"d\";d:1.5;}s:1:\"b\";a:1:{i:0;b:1;}}"
+    assert maybe_unserialize(full) != full
+    for cut in 0..full.len() {
+        if !full.is_char_boundary(cut) { continue }
+        let prefix: str = full[0..cut].clone()
+        assert maybe_unserialize(prefix) == prefix
+    }
+}

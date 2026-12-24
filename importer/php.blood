@@ -1,0 +1,234 @@
+/// PHP `unserialize` for WordPress option and meta values, producing JSON. Arrays whose keys are
+/// exactly `0..n-1` in order become JSON arrays, any other array a JSON object with string keys;
+/// objects become JSON objects whose first member `__class` names the PHP class.
+namespace bloodpress.importer
+
+/// A PHP serialized value that could not be read: `at` is the byte offset where reading stopped.
+@derive(Eq, Show)
+pub struct PhpError {
+    pub at: u64
+    pub detail: str
+}
+
+/// Nesting deeper than this is refused rather than risking the stack.
+pub const MAX_PHP_DEPTH: u64 = 64
+
+/// Parses `text`, which must hold exactly one PHP-serialized value, into JSON. Supports `N`,
+/// `b`, `i`, `d`, `s` (byte lengths), `a`, `O`, `C` and `E`; references (`r`, `R`) are refused.
+pub fn unserialize(text: str) -> std.json.Value fails { PhpError } {
+    let pos: u64 = 0
+    let v = parse_php(text, mut pos, 0)?
+    if pos != text.len() { fail PhpError { at: pos, detail: "trailing bytes after the value" } }
+    v
+}
+
+/// The JSON text of `text` when it is a complete PHP-serialized value, else `text` unchanged.
+pub fn maybe_unserialize(text: str) -> str {
+    if !looks_serialized(text) { return text.clone() }
+    let v = unserialize(text) catch { PhpError { .. } => return text.clone() }
+    std.json.encode(v)
+}
+
+/// WordPress's cheap `is_serialized` gate: a type tag then `:` (or exactly `N;`), ending in `;` or `}`.
+priv fn looks_serialized(text: str) -> bool {
+    let n = text.len()
+    if n < 2 { return false }
+    if text == "N;" { return true }
+    if n < 4 || text.byte(1) != ':' { return false }
+    let last = text.byte(n - 1)
+    if last != ';' && last != '}' { return false }
+    let tag = text.byte(0)
+    tag == 'a' || tag == 'O' || tag == 's' || tag == 'i' || tag == 'd' || tag == 'b' || tag == 'C' || tag == 'E'
+}
+
+priv fn parse_php(src: [u8], mut pos: u64, depth: u64) -> std.json.Value fails { PhpError } {
+    if depth > MAX_PHP_DEPTH { fail PhpError { at: pos, detail: "nested deeper than $MAX_PHP_DEPTH levels" } }
+    if pos >= src.len() { fail PhpError { at: pos, detail: "expected a value, found end of input" } }
+    let tag = src[pos]
+    if tag == 'N' {
+        expect_byte(src, mut pos, 'N')?
+        expect_byte(src, mut pos, ';')?
+        return .Null
+    }
+    expect_byte(src, mut pos, tag)?
+    expect_byte(src, mut pos, ':')?
+    match tag {
+        'b' => {
+            let at = pos
+            let digits = read_until(src, mut pos, ';')?
+            if digits != "0" && digits != "1" { fail PhpError { at, detail: "boolean must be 0 or 1" } }
+            .Bool { value: digits == "1" }
+        }
+        'i' => {
+            let at = pos
+            let digits = read_until(src, mut pos, ';')?
+            let n = parse_php_int(digits, at)?
+            std.json.Value.from_i64(n)
+        }
+        'd' => {
+            let at = pos
+            let text = read_until(src, mut pos, ';')?
+            php_float(text, at)?
+        }
+        's' => {
+            let s = read_sized_string(src, mut pos)?
+            expect_byte(src, mut pos, ';')?
+            .Str { value: s }
+        }
+        'E' => {
+            let s = read_sized_string(src, mut pos)?
+            expect_byte(src, mut pos, ';')?
+            .Str { value: s }
+        }
+        'a' => {
+            let count = read_count(src, mut pos, ':')?
+            expect_byte(src, mut pos, '{')?
+            let v = parse_members(src, mut pos, count, depth, "")?
+            expect_byte(src, mut pos, '}')?
+            v
+        }
+        'O' => {
+            let class = read_sized_string(src, mut pos)?
+            expect_byte(src, mut pos, ':')?
+            let count = read_count(src, mut pos, ':')?
+            expect_byte(src, mut pos, '{')?
+            let v = parse_members(src, mut pos, count, depth, class)?
+            expect_byte(src, mut pos, '}')?
+            v
+        }
+        'C' => {
+            let class = read_sized_string(src, mut pos)?
+            expect_byte(src, mut pos, ':')?
+            let len = read_count(src, mut pos, ':')?
+            expect_byte(src, mut pos, '{')?
+            let data = take_utf8(src, mut pos, len)?
+            expect_byte(src, mut pos, '}')?
+            let o = std.json.object()
+            o.push("__class", .Str { value: class })
+            o.push("__serialized", .Str { value: data })
+            o.finish()
+        }
+        _ => fail PhpError { at: pos - 2, detail: "unsupported type tag" },
+    }
+}
+
+/// Reads `count` key/value pairs. Without a `class`, keys exactly `0..count-1` in order make a
+/// JSON array; otherwise (or for objects) a JSON object, with `__class` first for objects.
+priv fn parse_members(src: [u8], mut pos: u64, count: u64, depth: u64, class: str) -> std.json.Value fails { PhpError } {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    let sequential = class.is_empty()
+    if !class.is_empty() {
+        keys.push("__class")
+        values.push(.Str { value: class.clone() })
+    }
+    for index in 0..count {
+        let key_at = pos
+        let key = parse_php(src, mut pos, depth + 1)?
+        let name: str = match key {
+            .Number { value } => value.text.clone(),
+            .Str { value } => value.clone(),
+            _ => fail PhpError { at: key_at, detail: "array key must be an integer or a string" },
+        }
+        if sequential && !(key is .Number { .. } && name == "$index") { sequential = false }
+        keys.push(name)
+        values.push(parse_php(src, mut pos, depth + 1)?)
+    }
+    if sequential { .List { items: values } } else { .Object { keys, values } }
+}
+
+/// Reads `<len>:"<len bytes>"` and returns the bytes as text.
+priv fn read_sized_string(src: [u8], mut pos: u64) -> str fails { PhpError } {
+    let len = read_count(src, mut pos, ':')?
+    expect_byte(src, mut pos, '"')?
+    let s = take_utf8(src, mut pos, len)?
+    expect_byte(src, mut pos, '"')?
+    s
+}
+
+/// Takes exactly `len` bytes as UTF-8 text.
+priv fn take_utf8(src: [u8], mut pos: u64, len: u64) -> str fails { PhpError } {
+    if len > src.len() - pos { fail PhpError { at: pos, detail: "length $len runs past the end of input" } }
+    let s = std.text.from_utf8_slice(src[pos..pos + len]) catch {
+        std.Malformed { .. } => fail PhpError { at: pos, detail: "string of $len bytes is not valid UTF-8" },
+    }
+    pos += len
+    s
+}
+
+/// Reads decimal digits up to `stop` and consumes `stop`.
+priv fn read_count(src: [u8], mut pos: u64, stop: u8) -> u64 fails { PhpError } {
+    let at = pos
+    let digits = read_until(src, mut pos, stop)?
+    if digits.is_empty() || digits.len() > 18 { fail PhpError { at, detail: "expected a length" } }
+    std.num.parse_u64(digits) catch { _ => fail PhpError { at, detail: "expected a length" } }
+}
+
+/// Reads ASCII text up to `stop` (exclusive) and consumes `stop`.
+priv fn read_until(src: [u8], mut pos: u64, stop: u8) -> str fails { PhpError } {
+    let end = std.bytes.find_byte(src, pos, src.len(), stop)
+    if end >= src.len() { fail PhpError { at: pos, detail: "missing terminator" } }
+    if end - pos > 64 { fail PhpError { at: pos, detail: "scalar text too long" } }
+    let text = std.text.from_utf8_slice(src[pos..end]) catch { std.Malformed { .. } => fail PhpError { at: pos, detail: "scalar text is not ASCII" } }
+    pos = end + 1
+    text
+}
+
+priv fn expect_byte(src: [u8], mut pos: u64, want: u8) fails { PhpError } {
+    if pos >= src.len() || src[pos] != want {
+        let w: str = std.text.from_utf8_lossy([want])
+        fail PhpError { at: pos, detail: "expected `$w`" }
+    }
+    pos += 1
+}
+
+priv fn parse_php_int(digits: str, at: u64) -> i64 fails { PhpError } {
+    let first: u64 = if digits.starts_with("+") { 1 } else { 0 }
+    let i: u64 = first
+    if i < digits.len() && digits.byte(i) == '-' { i += 1 }
+    if i >= digits.len() { fail PhpError { at, detail: "expected an integer" } }
+    while i < digits.len() {
+        let c = digits.byte(i)
+        if c < '0' || c > '9' { fail PhpError { at, detail: "expected an integer" } }
+        i += 1
+    }
+    let body: view str = digits[first..]
+    std.num.parse_i64(body) catch { _ => fail PhpError { at, detail: "integer out of range" } }
+}
+
+/// A PHP float as a JSON number. `INF`, `-INF` and `NAN` have no JSON number, so they stay text.
+priv fn php_float(text: str, at: u64) -> std.json.Value fails { PhpError } {
+    if text == "INF" || text == "-INF" || text == "NAN" { return .Str { value: text.clone() } }
+    if is_json_number(text) { return .Number { value: std.json.Number { text: text.clone() } } }
+    let f = std.num.parse_f64(text) catch { std.Malformed { .. } => fail PhpError { at, detail: "expected a float" } }
+    std.json.Value.from_f64(f)
+}
+
+/// RFC 8259 number grammar: `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`.
+priv fn is_json_number(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    if i < n && s.byte(i) == '-' { i += 1 }
+    if i >= n { return false }
+    if s.byte(i) == '0' {
+        i += 1
+    } else if s.byte(i) >= '1' && s.byte(i) <= '9' {
+        while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    } else {
+        return false
+    }
+    if i < n && s.byte(i) == '.' {
+        i += 1
+        let start = i
+        while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+        if i == start { return false }
+    }
+    if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < n && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1 }
+        let start = i
+        while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+        if i == start { return false }
+    }
+    i == n
+}

@@ -1,0 +1,31 @@
+namespace bloodpress.importer
+
+test "prefix validation" {
+    assert is_valid_prefix("wp_") && is_valid_prefix("Site2_")
+    assert !is_valid_prefix("") && !is_valid_prefix("wp;") && !is_valid_prefix("wp-") && !is_valid_prefix("w p")
+}
+
+test "seconds keep millisecond precision" {
+    assert seconds(0) == "0.000s"
+    assert seconds(7_000_000) == "0.007s"
+    assert seconds(1_234_567_890) == "1.234s"
+    assert seconds(61_050_000_000) == "61.050s"
+}
+
+test "summary lists counts, legacy tables, kinds, warnings and timing" {
+    let r = ImportReport {
+        prefix: "wp_",
+        counts: [Count { name: "posts", source: 5, imported: 4 }],
+        kinds: [Count { name: "post", source: 4, imported: 4 }],
+        legacy: [Count { name: "legacy_wp_links", source: 0, imported: 0 }],
+        warnings: ["menu item 9 belongs to no menu; skipped"],
+        dropped_warnings: 2,
+    }
+    let s = render_summary("in.sql", "out.sqlite", 123, r, Timing { read_ns: 1_000_000, scan_ns: 2_000_000, import_ns: 3_000_000, total_ns: 6_000_000 })
+    assert s.contains("in.sql (123 bytes) -> out.sqlite, table prefix `wp_`")
+    assert s.contains("  posts                                       5          4\n")
+    assert s.contains("legacy_wp_links")
+    assert s.contains("posts by kind: post 4")
+    assert s.contains("warnings (3):") && s.contains("... and 2 more")
+    assert s.contains("total 0.006s")
+}

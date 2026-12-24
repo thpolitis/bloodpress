@@ -1,0 +1,46 @@
+/// Loads a dump file into memory. Gzip input (detected by its magic bytes, so `.sql.gz` and a
+/// misnamed `.sql` both work) is inflated with `std.compress.gzip` under a size cap.
+namespace bloodpress.importer
+
+/// The largest dump, compressed or inflated, the importer holds in memory.
+pub const MAX_DUMP_BYTES: u64 = 4_294_967_296
+
+priv const GZIP_INPUT_CHUNK: u64 = 1_048_576
+priv const GZIP_OUTPUT_STEP: u64 = 16_777_216
+
+/// The SQL text bytes of the dump at `path`, inflated when it is gzip.
+pub fn read_dump(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ImportError } {
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => fail ImportError.Io { path: path.clone(), detail: std.text.show(kind) },
+    }
+    if raw.len() > MAX_DUMP_BYTES { fail ImportError.TooLarge { limit: MAX_DUMP_BYTES } }
+    if is_gzip(raw) { gunzip(raw, MAX_DUMP_BYTES)? } else { raw }
+}
+
+/// Whether `data` starts with the gzip magic bytes.
+pub fn is_gzip(data: [u8]) -> bool {
+    data.len() >= 2 && data[0] == 31 && data[1] == 139
+}
+
+/// Inflates every gzip member in `data`, refusing output beyond `max_out` bytes.
+pub fn gunzip(data: [u8], max_out: u64) -> Vec<u8> fails { ImportError } {
+    let decoder = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out })
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    try {
+        while at < data.len() {
+            let end = std.num.min(at + GZIP_INPUT_CHUNK, data.len())
+            let (taken, _) = decoder.push_bounded(data[at..end], GZIP_OUTPUT_STEP, mut out)?
+            at += taken
+            loop {
+                let (_, produced) = decoder.push_bounded(data[0..0], GZIP_OUTPUT_STEP, mut out)?
+                if produced == 0 { break }
+            }
+        }
+        let _ = decoder.finish(mut out)?
+    } catch {
+        std.compress.gzip.Error.OutputTooLarge => fail ImportError.TooLarge { limit: max_out },
+        e => fail ImportError.Gzip { detail: std.text.show(e) },
+    }
+    out
+}

@@ -1,0 +1,258 @@
+namespace bloodpress.importer
+
+priv fn dump_of(text: str) -> Dump fails { DumpError } {
+    scan(std.bytes.of_str(text))?
+}
+
+priv fn rows_of(d: Dump, table: str) -> Vec<Vec<Value>> fails { DumpError } {
+    let out: Vec<Vec<Value>> = []
+    let c = d.cursor(table)
+    while c.next(d)? is .Some(row) {
+        out.push(row)
+    }
+    out
+}
+
+/// The single value of a one-row, one-column table `t` holding `literal`.
+priv fn literal(text: str) -> Value fails { DumpError } {
+    let d = dump_of("CREATE TABLE `t` (`v` longtext);\nINSERT INTO `t` VALUES ($text);\n")?
+    let rows = rows_of(d, "t")?
+    assert rows.len() == 1 && rows[0].len() == 1
+    rows[0][0].clone()
+}
+
+priv fn fault_of(text: str) -> DumpError {
+    try {
+        let d = dump_of(text)?
+        let _ = rows_of(d, "t")?
+        DumpError { at: 0, fault: .UnexpectedToken, detail: "no error" }
+    } catch {
+        e => e,
+    }
+}
+
+test "create table records column order and skips keys" {
+    let d = dump_of("""
+        CREATE TABLE `wp_posts` (
+          `ID` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+          `post_title` text NOT NULL DEFAULT 'a, (b)',
+          `post_status` varchar(20) NOT NULL DEFAULT 'publish' COMMENT 'it''s, here',
+          `kind` enum('a','b,c') DEFAULT NULL,
+          PRIMARY KEY (`ID`),
+          KEY `type_status_date` (`post_status`,`ID`),
+          UNIQUE KEY `x` (`kind`(10))
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """)?
+    assert d.tables.len() == 1
+    assert d.tables[0].name == "wp_posts"
+    assert d.tables[0].columns == ["ID", "post_title", "post_status", "kind"]
+    assert d.column("wp_posts", "post_status") == .Some(2)
+    assert d.column("wp_posts", "missing") is .None
+    assert d.row_count("wp_posts") == 0
+}
+
+test "mysqldump preamble, comments, locks and sets are skipped" {
+    let d = dump_of("""
+        /*M!999999\\- enable the sandbox mode */
+        -- MariaDB dump 10.19
+        --
+        /*!40101 SET NAMES utf8mb4 */;
+        # hash comment
+        DROP TABLE IF EXISTS `t`;
+        CREATE TABLE /*!32312 IF NOT EXISTS*/ `t` (`a` int, `b` text);
+        LOCK TABLES `t` WRITE;
+        /*!40000 ALTER TABLE `t` DISABLE KEYS */;
+        set autocommit=0;
+        INSERT INTO `t` VALUES (1,'x'),(2,'y');
+        UNLOCK TABLES;
+        commit;
+        SET @x = 'semi;colon';
+        """)?
+    let rows = rows_of(d, "t")?
+    assert rows.len() == 2
+    assert rows[0] == [Value.Number("1"), Value.Text("x")]
+    assert rows[1] == [Value.Number("2"), Value.Text("y")]
+    assert d.row_count("t") == 2
+}
+
+test "string escapes decode like MySQL" {
+    assert literal(r"'a\0b'")? == Value.Text("a\0b")
+    assert literal(r"'it\'s'")? == Value.Text("it's")
+    assert literal(r#"'say \"hi\"'"#)? == Value.Text("say \"hi\"")
+    assert literal(r"'\b'")? == Value.Text("\u{8}")
+    assert literal(r"'l1\nl2\r\t'")? == Value.Text("l1\nl2\r\t")
+    assert literal(r"'\Z'")? == Value.Text("\u{1a}")
+    assert literal(r"'back\\slash'")? == Value.Text("back\\slash")
+    assert literal(r"'100\% \_x'")? == Value.Text("100\\% \\_x")
+    assert literal(r"'it''s'")? == Value.Text("it's")
+    assert literal(r"'\q'")? == Value.Text("q")
+    assert literal("\"dq \"\"x\"\"\"")? == Value.Text("dq \"x\"")
+    assert literal("''")? == Value.Text("")
+}
+
+test "multibyte UTF-8 and structural bytes inside strings survive" {
+    assert literal("'Ünïcödé 日本 😀'")? == Value.Text("Ünïcödé 日本 😀")
+    assert literal("'a),(b;c, \\'d\\')'")? == Value.Text("a),(b;c, 'd')")
+    assert literal("'-- not a comment /* nor this */ # nor'")? == Value.Text("-- not a comment /* nor this */ # nor")
+    assert literal("'line\nbreak'")? == Value.Text("line\nbreak")
+}
+
+test "NULL, numbers and keywords" {
+    assert literal("NULL")? == Value.Null
+    assert literal("null")? == Value.Null
+    assert literal("-42")? == Value.Number("-42")
+    assert literal("3.50")? == Value.Number("3.50")
+    assert literal("-1.5e-3")? == Value.Number("-1.5e-3")
+    assert literal(".5")? == Value.Number(".5")
+    assert literal("TRUE")? == Value.Number("1")
+}
+
+test "hex, bit and binary literals" {
+    assert literal("0x414243")? == Value.Binary([65u8, 66, 67])
+    assert literal("0xABC")? == Value.Binary([10u8, 188])
+    assert literal("X'ff00'")? == Value.Binary([255u8, 0])
+    assert literal("b'101'")? == Value.Binary([5u8])
+    assert literal("0b100000001")? == Value.Binary([1u8, 1])
+    assert literal("_binary 'abc'")? == Value.Binary([97u8, 98, 99])
+    assert literal("_utf8mb4'héllo'")? == Value.Text("héllo")
+    assert literal(r"'\0\0'")? == Value.Text("\0\0")
+}
+
+test "invalid UTF-8 in a string becomes binary" {
+    let src: Vec<u8> = std.bytes.of_str("CREATE TABLE `t` (`v` blob);\nINSERT INTO `t` VALUES ('")
+    src.push(255)
+    src.push(254)
+    for b in std.bytes.of_str("');") { src.push(b) }
+    let d = scan(move src)?
+    let rows = rows_of(d, "t")?
+    assert rows[0][0] == Value.Binary([255u8, 254])
+}
+
+test "empty tables, several inserts and multiple dumps" {
+    let d = dump_of("""
+        CREATE TABLE `e` (`a` int);
+        CREATE TABLE `t` (`a` int);
+        INSERT INTO `t` VALUES (1);
+        INSERT INTO `t` VALUES (2),(3);
+        CREATE TABLE `u` (`a` int);
+        INSERT INTO `u` VALUES (9);
+        CREATE TABLE `u` (`a` int, `b` int);
+        INSERT INTO `u` VALUES (7,8);
+        """)?
+    assert rows_of(d, "e")?.is_empty()
+    assert rows_of(d, "missing")?.is_empty()
+    assert rows_of(d, "t")?.len() == 3
+    let u = rows_of(d, "u")?
+    assert u.len() == 1 && u[0] == [Value.Number("7"), Value.Number("8")]
+    assert d.row_count("t") == 3
+}
+
+test "extended insert with one row per line and column lists" {
+    let d = dump_of("""
+        CREATE TABLE `t` (`a` int, `b` text, `c` text);
+        INSERT INTO `t` VALUES
+        (1,'x',NULL),
+        (2,'y','z');
+        INSERT IGNORE INTO `t` (`c`, `a`) VALUES (  'cc' , 5 );
+        INSERT INTO `schemaless` (`k`,`v`) VALUES ('a','b');
+        """)?
+    let rows = rows_of(d, "t")?
+    assert rows.len() == 3
+    assert rows[2] == [Value.Number("5"), Value.Null, Value.Text("cc")]
+    assert d.tables[1].columns == ["k", "v"]
+    assert rows_of(d, "schemaless")?[0] == [Value.Text("a"), Value.Text("b")]
+}
+
+test "huge rows decode in one piece" {
+    let big: str = ""
+    for _ in 0..20_000 { big.push("ab'c\\\\") }
+    let encoded = big.replace("'", "''")
+    let v = literal("'$encoded'")?
+    let want: str = ""
+    for _ in 0..20_000 { want.push("ab'c\\") }
+    assert v == Value.Text(want)
+}
+
+test "malformed input fails with a typed error and offset" {
+    let e1 = fault_of("CREATE TABLE `t` (`a` text);\nINSERT INTO `t` VALUES ('open);\n")
+    assert e1.fault == DumpFault.UnterminatedString && e1.at == 53
+    let e2 = fault_of("CREATE TABLE `t` (`a` int, `b` int);\nINSERT INTO `t` VALUES (1);\n")
+    assert e2.fault == DumpFault.ColumnCountMismatch && e2.at == 60
+    let e3 = fault_of("CREATE TABLE `t` (`a` int);\nINSERT INTO `t` VALUES (1,2);\n")
+    assert e3.fault == DumpFault.ColumnCountMismatch
+    let e4 = fault_of("INSERT INTO `t` VALUES (1);")
+    assert e4.fault == DumpFault.UnknownTable && e4.at == 12
+    let e5 = fault_of("/* never closed")
+    assert e5.fault == DumpFault.UnterminatedComment && e5.at == 0
+    let e6 = fault_of("CREATE TABLE `t` (`a` int);\nINSERT INTO `t` VALUES (1) (2);")
+    assert e6.fault == DumpFault.UnexpectedToken
+    let e7 = fault_of("CREATE TABLE `t` (`a` int);\nINSERT INTO `t` VALUES (abc);")
+    assert e7.fault == DumpFault.BadLiteral && e7.at == 52
+    let e8 = fault_of("CREATE TABLE `t` (`a` int);\nINSERT INTO `t` (`zz`) VALUES (1);")
+    assert e8.fault == DumpFault.UnknownColumn
+    let e9 = fault_of("CREATE TABLE `t` (`a` int);\nINSERT INTO `t` VALUES (0x1g);")
+    assert e9.fault == DumpFault.BadLiteral
+    let e10 = fault_of("CREATE TABLE `t` (`a")
+    assert e10.fault == DumpFault.UnterminatedIdentifier && e10.at == 18
+    assert e1.message().contains("byte 53")
+}
+
+priv const TRICKY: str = """
+    /*!40101 SET NAMES utf8mb4 */;
+    -- comment
+    CREATE TABLE `t` (`a` int, `b` text DEFAULT 'x,(y)', `c` blob, KEY `k` (`a`));
+    INSERT INTO `t` VALUES (1,'it''s \\\\ \\'q\\' é 😀',0xCAFE),(-2.5e3,NULL,_binary 'z'),(3,"d""q",X'00');
+    SET @a = 'semi;colon';
+    INSERT INTO `t` (`b`,`a`) VALUES ('only b',4);
+    """
+
+/// Scans `text` and decodes every row, reporting whether a typed error ended it.
+priv fn scan_all(move src: Vec<u8>) -> bool {
+    try {
+        let d = scan(move src)?
+        for t in d.tables {
+            let _ = rows_of(d, t.name)?
+        }
+        true
+    } catch {
+        DumpError { .. } => false,
+    }
+}
+
+test "every truncation of a dump either parses or fails with a typed error" {
+    let full = std.bytes.of_str(TRICKY)
+    assert scan_all(full.clone())
+    let failures: u64 = 0
+    for cut in 0..full.len() {
+        if !scan_all(full.view_of()[0..cut].to_vec()) { failures += 1 }
+    }
+    assert failures > 0
+}
+
+/// One step of Knuth's 64-bit linear congruential generator.
+@overflow(wrap)
+priv fn lcg_next(x: u64) -> u64 {
+    x * 6364136223846793005 + 1442695040888963407
+}
+
+test "single-byte corruptions never trap" (seed: u64) {
+    let full = std.bytes.of_str(TRICKY)
+    let state: u64 = lcg_next(seed)
+    let noise: Vec<u8> = [0u8, '\'', '"', '`', '\\', '(', ')', ',', ';', '/', '*', '-', '#', 'N', '0', 'x', 255]
+    for _ in 0..300 {
+        state = lcg_next(state)
+        let at = (state >> 33) % full.len()
+        let pick = (state >> 13) % noise.len()
+        let mutated = full.clone()
+        mutated[at] = noise[pick]
+        let _ = scan_all(move mutated)
+    }
+    assert true
+}
+
+test "a trailing backslash inside a quoted span is an unterminated string" {
+    let e = fault_of("SET @x = 'abc\\")
+    assert e.fault == DumpFault.UnterminatedString && e.at == 9
+    let e2 = fault_of("CREATE TABLE `t` (`a` text);\nINSERT INTO `t` VALUES ('abc\\")
+    assert e2.fault == DumpFault.UnterminatedString
+}

@@ -1,0 +1,192 @@
+/// `bloodpress-import DUMP OUT [--prefix P] [--force]`: imports a WordPress dump into a new
+/// bloodpress SQLite database. The database is built beside OUT under a temporary name and
+/// renamed into place only after the import commits, so OUT is never left half-written.
+namespace bloodpress.importer
+
+/// Import a WordPress MySQL/MariaDB dump into a bloodpress SQLite database.
+@derive(cli.Command)
+@cli.Command(name: "bloodpress-import")
+priv struct ImportCli {
+    @cli.Command(positional: true, value_name: "DUMP", help: "WordPress dump (.sql, or gzip .sql.gz)")
+    priv dump: str
+    @cli.Command(positional: true, value_name: "OUT", help: "SQLite database file to create")
+    priv out: str
+    @cli.Command(help: "WordPress table prefix (detected when omitted, usually wp_)")
+    priv prefix: Option<str>
+    @cli.Command(help: "Replace OUT when it already exists")
+    priv force: bool
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: ImportCli = cli.try_parse_env_as<ImportCli>("bloodpress-import", "") catch {
+            usage => return cli.report(move usage),
+        }
+        try {
+            run_import(args)?
+            0u8
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("bloodpress-import: error: ${e.message()}")
+                1u8
+            }
+        }
+    }
+}
+
+priv fn run_import(args: ImportCli) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ImportError } {
+    if args.dump.is_empty() || args.out.is_empty() { fail ImportError.Usage { detail: "DUMP and OUT must be non-empty paths" } }
+    if file_exists(args.out)? && !args.force {
+        fail ImportError.Usage { detail: "${args.out} already exists; pass --force to replace it" }
+    }
+    if args.prefix is .Some(p) && !is_valid_prefix(p) {
+        fail ImportError.Usage { detail: "--prefix must be letters, digits and underscores" }
+    }
+    let started = std.sys.Clock.now()
+    let bytes = read_dump(args.dump)?
+    let source_bytes = bytes.len()
+    let read_done = std.sys.Clock.now()
+    let d = scan(move bytes) catch { e => fail ImportError.Dump { error: e } }
+    let scan_done = std.sys.Clock.now()
+    let temp = "${args.out}.importing"
+    remove_database_files(temp)?
+    let now = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%F %T")
+    let report = try {
+        build_database(temp, d, args.prefix, now)?
+    } catch {
+        e => {
+            remove_database_files(temp) catch {
+                cleanup => std.sys.Stdio.eprintln("bloodpress-import: warning: could not remove $temp: ${cleanup.message()}"),
+            }
+            fail e
+        }
+    }
+    let import_done = std.sys.Clock.now()
+    remove_database_files(args.out)?
+    std.sys.Fs.rename(temp, args.out) catch {
+        std.sys.IoError { kind, .. } => fail ImportError.Io { path: args.out.clone(), detail: std.text.show(kind) },
+    }
+    let timing = Timing { read_ns: read_done - started, scan_ns: scan_done - read_done, import_ns: import_done - scan_done, total_ns: std.sys.Clock.now() - started }
+    let summary = render_summary(args.dump, args.out, source_bytes, report, timing)
+    std.sys.Stdio.write_out(std.bytes.of_str(summary)) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("bloodpress-import: imported, but could not print the summary: ${std.text.show(kind)}"),
+    }
+}
+
+/// Imports into a fresh SQLite file at `path`, then folds the WAL back into the main file and
+/// switches to rollback journaling so the result is one self-contained file.
+priv fn build_database(db_path: str, d: Dump, prefix: Option<str>, now: str) -> ImportReport needs { std.sys.Fs, std.sys.Clock } fails { ImportError } {
+    try {
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let report = import_dump(d, prefix, now)?
+            seal_database()?
+            report
+        }
+    } catch {
+        ImportError.Io { path, detail } => fail ImportError.Io { path, detail },
+        ImportError.Gzip { detail } => fail ImportError.Gzip { detail },
+        ImportError.TooLarge { limit } => fail ImportError.TooLarge { limit },
+        ImportError.Dump { error } => fail ImportError.Dump { error },
+        ImportError.NoWordPressTables => fail ImportError.NoWordPressTables,
+        ImportError.MissingTable { table } => fail ImportError.MissingTable { table },
+        ImportError.MissingColumn { table, column } => fail ImportError.MissingColumn { table, column },
+        ImportError.Usage { detail } => fail ImportError.Usage { detail },
+        ImportError.Database { detail } => fail ImportError.Database { detail },
+        e => fail database_error(e),
+    }
+}
+
+/// Folds the WAL into the main file and leaves rollback journaling on.
+priv fn seal_database() needs { sql.sqlite.Sqlite } fails { ImportError } {
+    try {
+        let _ = sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?
+        sql.sqlite.Sqlite.pragma_exec("journal_mode = DELETE")?
+    } catch {
+        e => fail database_error(e),
+    }
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } fails { ImportError } {
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { kind, .. } => fail ImportError.Io { path: path.clone(), detail: std.text.show(kind) },
+    }
+}
+
+/// Removes `path` and its `-wal`, `-shm` and `-journal` companions; a stale companion left
+/// beside a new database file would be replayed into it.
+priv fn remove_database_files(path: str) needs { std.sys.Fs } fails { ImportError } {
+    let names: Vec<str> = [path.clone(), "$path-wal", "$path-shm", "$path-journal"]
+    for name in names {
+        if file_exists(name)? {
+            std.sys.Fs.remove(name) catch {
+                std.sys.IoError { kind, .. } => fail ImportError.Io { path: name.clone(), detail: std.text.show(kind) },
+            }
+        }
+    }
+}
+
+/// A table prefix as WordPress allows it: ASCII letters, digits and `_`.
+pub fn is_valid_prefix(p: str) -> bool {
+    if p.is_empty() || p.len() > 64 { return false }
+    for i in 0..p.len() {
+        let c = p.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub struct Timing {
+    pub read_ns: u64
+    pub scan_ns: u64
+    pub import_ns: u64
+    pub total_ns: u64
+}
+
+/// The human-readable import summary the CLI prints.
+pub fn render_summary(dump: str, out: str, source_bytes: u64, r: ImportReport, t: Timing) -> str {
+    let s: str = "bloodpress-import: $dump ($source_bytes bytes) -> $out, table prefix `${r.prefix}`\n\n"
+    s.push("  ${pad("table", 34)} ${pad_left("dump rows", 10)} ${pad_left("imported", 10)}\n")
+    for c in r.counts {
+        s.push("  ${pad(c.name, 34)} ${pad_left("${c.source}", 10)} ${pad_left("${c.imported}", 10)}\n")
+    }
+    for c in r.legacy {
+        s.push("  ${pad(c.name, 34)} ${pad_left("${c.source}", 10)} ${pad_left("${c.imported}", 10)}\n")
+    }
+    if !r.kinds.is_empty() {
+        let parts: Vec<str> = []
+        for k in r.kinds { parts.push("${k.name} ${k.imported}") }
+        s.push("\n  posts by kind: ${std.text.join(parts, ", ")}\n")
+    }
+    let warned = r.warnings.len() + r.dropped_warnings
+    if warned > 0 {
+        s.push("\n  warnings ($warned):\n")
+        for w in r.warnings { s.push("    - $w\n") }
+        if r.dropped_warnings > 0 { s.push("    - ... and ${r.dropped_warnings} more\n") }
+    }
+    s.push("\n  time: read ${seconds(t.read_ns)}, scan ${seconds(t.scan_ns)}, import ${seconds(t.import_ns)}, total ${seconds(t.total_ns)}\n")
+    s
+}
+
+/// `ns` as seconds with millisecond precision (`1.234s`).
+pub fn seconds(ns: u64) -> str {
+    let ms = ns / 1_000_000
+    let frac = ms % 1000
+    let pad_frac: str = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "${ms / 1000}.$pad_frac${frac}s"
+}
+
+priv fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn pad_left(s: str, width: u64) -> str {
+    let out: str = ""
+    let n = s.len()
+    while out.len() + n < width { out.push(" ") }
+    out.push(s)
+    out
+}

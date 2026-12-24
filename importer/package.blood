@@ -1,0 +1,10 @@
+/// Imports a WordPress MySQL dump (.sql or .sql.gz) into a bloodpress SQLite database.
+Package {
+    name: "bloodpress.importer"
+    entry: "bloodpress.importer.main"
+    deps: [
+        Dep { name: "bloodpress.core", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
