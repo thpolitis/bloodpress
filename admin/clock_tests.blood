@@ -67,6 +67,18 @@ test "zones come from timezone_string, UTC offsets or gmt_offset" {
     assert zone_from_options("", "99") == Zone {}
 }
 
+test "a non-empty timezone_string wins over a stale gmt_offset" {
+    assert zone_from_options("UTC", "2") == Zone {}
+    assert zone_from_options("Etc/UTC", "2") == Zone {}
+    assert zone_from_options("GMT", "2") == Zone {}
+    assert zone_from_options("Europe/Athens", "0") == ATHENS
+    assert zone_from_options("UTC+3", "2") == Zone { standard_offset: 10800 }
+    // POSIX signs: Etc/GMT-2 is two hours east of UTC
+    assert zone_from_options("Etc/GMT-2", "0") == Zone { standard_offset: 7200 }
+    assert zone_from_options("Etc/GMT+5", "0") == Zone { standard_offset: -18000 }
+    assert zone_from_options("Etc/GMT+x", "1") == Zone { standard_offset: 3600, exact: false }
+}
+
 test "datetime-local values are derived from stored times" {
     assert datetime_input_value("2026-12-24 18:05:00") == "2026-12-24T18:05"
     assert datetime_input_value("") == ""

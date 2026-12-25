@@ -4,8 +4,8 @@
 /// No tz database is read (that would need file access in every request); instead European Union
 /// zones are modelled exactly by their standard offset plus the EU daylight-saving rule (last
 /// Sunday of March to last Sunday of October, switching at 01:00 UTC), which holds for every EU
-/// zone since 1996. `UTC±H[:MM]` strings and WordPress's numeric `gmt_offset` are fixed offsets.
-/// Any other zone name falls back to `gmt_offset` and the screen says so.
+/// zone since 1996. `UTC`, `UTC±H[:MM]`, `Etc/GMT±H` and WordPress's numeric `gmt_offset` are
+/// fixed offsets. Any other zone name falls back to `gmt_offset` and the screen says so.
 namespace bloodpress.admin
 
 priv const SECONDS_PER_DAY: i64 = 86400
@@ -119,18 +119,25 @@ priv fn derived_publish_dates(zone: Zone, utc: i64) -> PublishDates {
     PublishDates { utc, at: format_datetime(utc), local: format_datetime(utc_to_local(zone, utc)) }
 }
 
-/// The zone the site options describe: a known `timezone_string`, else a `UTC±H[:MM]` string,
-/// else the numeric `gmt_offset` hours (`2`, `-3.5`), else UTC.
+/// The zone the site options describe. As in WordPress's `wp_timezone_string()`, a non-empty
+/// `timezone_string` wins over `gmt_offset`, which can be stale: a known EU zone, `UTC`/`GMT`
+/// (optionally under `Etc/`), `UTC±H[:MM]`, or POSIX-signed `Etc/GMT±H` (`Etc/GMT-2` is two hours
+/// east). Without one, the numeric `gmt_offset` hours (`2`, `-3.5`), else UTC.
 pub fn zone_from_options(timezone_string: str, gmt_offset: str) -> Zone {
     let name: str = timezone_string.trim()
-    if name.is_empty() || name == "UTC" {
+    if name.is_empty() {
         return Zone { standard_offset: parse_hours_offset(gmt_offset) ?? 0 }
     }
     if eu_standard_offset(name) is .Some(offset) {
         return Zone { standard_offset: offset, eu_dst: true }
     }
+    let bare: str = if name.starts_with("Etc/") { name[4..].clone() } else { name.clone() }
+    if bare == "UTC" || bare == "GMT" { return Zone {} }
     if name.starts_with("UTC") {
         if parse_hours_offset(name[3..]) is .Some(offset) { return Zone { standard_offset: offset } }
+    }
+    if name.starts_with("Etc/GMT") {
+        if parse_hours_offset(name[7..]) is .Some(offset) { return Zone { standard_offset: -offset } }
     }
     Zone { standard_offset: parse_hours_offset(gmt_offset) ?? 0, exact: false }
 }
