@@ -21,7 +21,7 @@ priv const MAX_ALT_BYTES: u64 = 500
 priv const MAX_NAME_ATTEMPTS: u64 = 1000
 priv const ACCEPTED_EXTENSIONS: str = ".jpg,.jpeg,.png,.gif,.webp,.avif,.pdf,.mp4,.mp3"
 priv const ACCEPTED_TYPES_TEXT: str = "Only JPEG, PNG, GIF, WebP, AVIF, PDF, MP4 and MP3 files can be uploaded."
-priv const UPLOADS_DISABLED_TEXT: str = "Uploads are disabled: the server has no uploads directory (start it with --uploads DIR)."
+priv const UPLOADS_DISABLED_TEXT: str = "Uploads are disabled: the server has no writable uploads directory (start it with --uploads DIR, without --uploads-read-only)."
 
 /// A sanitised upload file name: `stem` is lowercase ASCII letters, digits and single inner
 /// `-`; `ext` is an allowlisted lowercase extension.

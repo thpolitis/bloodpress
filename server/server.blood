@@ -36,6 +36,9 @@ pub struct Defaults {
     /// Directory of uploaded media; empty serves none unless `--uploads` is given.
     pub uploads_dir: str = ""
     pub uploads_prefix: str = bloodpress.web.DEFAULT_UPLOADS_PREFIX
+    /// Serve the uploads directory but refuse admin uploads into it, as `--uploads-read-only`
+    /// does; the flag can turn it on but not off.
+    pub uploads_read_only: bool = false
     /// RSS `<language>` code.
     pub language: str = "en"
 }
@@ -51,6 +54,8 @@ pub struct ServeArgs {
     priv host: str = "127.0.0.1",
     @cli.Command(long: "uploads", value_name: "DIR", help: "Directory of uploaded media; admin uploads are written here")
     priv uploads: Option<str> = .None,
+    @cli.Command(long: "uploads-read-only", help: "Serve --uploads but disable admin uploads into it")
+    priv uploads_read_only: bool = false,
     @cli.Command(long: "theme-dir", value_name: "DIR", help: "Directory of the theme's static assets")
     priv theme_dir: Option<str> = .None,
     @cli.Command(long: "site-url", value_name: "URL", help: "Absolute site URL used in feeds (default: http://HOST:PORT)")
@@ -155,11 +160,12 @@ pub fn serve(defaults: Defaults, opts: ServeArgs) -> u8 needs {
     }
     warn_missing_dir(name, "--theme-dir", cfg.theme_dir)
     warn_missing_dir(name, "--uploads", cfg.uploads_dir)
-    let max_body: u64 = request_body_limit(admin_config(cfg))
+    let admin = admin_config(cfg, opts.uploads_read_only || defaults.uploads_read_only)
+    let max_body: u64 = request_body_limit(admin)
     let listen_url = "http://${opts.host}:${opts.port}"
     let migrated = try { bloodpress.core.migrate()? } catch { err => return database_failed(defaults, opts.db, std.text.show(err)) }
     let _ = migrated
-    provide { bloodpress.web.Settings.Fixed(move cfg), StderrLog, Server } {
+    provide { bloodpress.web.Settings.Fixed(move cfg), StderrLog, Server(move admin) } {
         listen(addr, opts.port, max_body, "$name: serving ${opts.db} at $listen_url (admin at $listen_url${bloodpress.admin.PREFIX}/)")
     }
 }
@@ -269,8 +275,8 @@ priv fn listen(addr: u32, port: u16, max_body: u64, banner: str) -> u8 needs { h
     }
 }
 
-/// Every request: admin paths go to the admin, the rest to the public site.
-pub layer Server: http.App needs {
+/// Every request: admin paths go to the admin with `admin`, the rest to the public site.
+pub layer Server(move admin: bloodpress.admin.Config): http.App needs {
     sql.Db,
     bloodpress.core.Theme,
     bloodpress.core.Redirects,
@@ -287,19 +293,21 @@ pub layer Server: http.App needs {
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if is_admin_path(req.path()) { return bloodpress.admin.handle_with_uploads(admin_config(bloodpress.web.Settings.config()), req) }
+        if is_admin_path(req.path()) { return bloodpress.admin.handle_with_uploads(admin, req) }
         bloodpress.web.handle(req)
     }
 }
 
 /// The admin settings that follow the site's: media thumbnails use the configured uploads prefix,
 /// uploads go to the served uploads directory, and no upload may exceed what the site serves.
-pub fn admin_config(site: bloodpress.web.Config) -> bloodpress.admin.Config {
+/// With `uploads_read_only` the admin gets no uploads directory, so it refuses uploads while the
+/// public site still serves the files.
+pub fn admin_config(site: bloodpress.web.Config, uploads_read_only: bool) -> bloodpress.admin.Config {
     let prefix: str = site.uploads_prefix.clone()
     let base: str = if prefix.ends_with("/") { prefix[..prefix.len() - 1].clone() } else { prefix }
     bloodpress.admin.Config {
         uploads_base: base,
-        uploads_dir: site.uploads_dir.clone(),
+        uploads_dir: if uploads_read_only { "" } else { site.uploads_dir.clone() },
         max_upload_bytes: std.num.min(bloodpress.admin.DEFAULT_MAX_UPLOAD_BYTES, site.max_static_bytes),
     }
 }

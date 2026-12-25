@@ -4,6 +4,20 @@ priv fn app_body(r: http.Response) -> str {
     std.text.from_utf8_slice(r.body.as_bytes()) ?? ""
 }
 
+/// The admin config of a site without an uploads directory.
+priv fn open_admin() -> bloodpress.admin.Config {
+    admin_config(bloodpress.web.Config { admin_prefix: bloodpress.admin.PREFIX }, false)
+}
+
+/// The `serve` options `args` parse to, or `None` when they do not parse to `serve`.
+priv fn parse_serve(args: Vec<str>) -> Option<ServeArgs> {
+    let parsed: Cli = cli.parse_versioned<Cli>("bloodpress", "", args) catch { cli.Usage { .. } => return .None }
+    match parsed.cmd {
+        .Serve { opts } => .Some(opts.clone()),
+        _ => .None,
+    }
+}
+
 test "is_admin_path matches the prefix and paths below it only" {
     assert is_admin_path("/bp-admin")
     assert is_admin_path("/bp-admin/")
@@ -38,7 +52,7 @@ test "the server sends admin paths to the admin and everything else to the publi
             bloodpress.core.AdminPages.Base,
             bloodpress.web.Settings.Fixed(move bloodpress.web.Config { admin_prefix: bloodpress.admin.PREFIX }),
             std.Log.Null,
-            Server,
+            Server(move open_admin()),
         } {
             let home = http.call(.Get, "/")
             assert home.status == 200
@@ -63,16 +77,46 @@ test "first_line drops the line ending" {
 }
 
 test "the admin uses the site's uploads prefix" {
-    assert admin_config(bloodpress.web.Config { uploads_prefix: "/app/uploads/" }).uploads_base == "/app/uploads"
-    assert admin_config(bloodpress.web.Config {}).uploads_base == "/wp-content/uploads"
+    assert admin_config(bloodpress.web.Config { uploads_prefix: "/app/uploads/" }, false).uploads_base == "/app/uploads"
+    assert admin_config(bloodpress.web.Config {}, false).uploads_base == "/wp-content/uploads"
 }
 
 test "the admin stores uploads in the served uploads directory within the served size" {
-    let admin = admin_config(bloodpress.web.Config { uploads_dir: "/srv/uploads", max_static_bytes: 1000 })
+    let admin = admin_config(bloodpress.web.Config { uploads_dir: "/srv/uploads", max_static_bytes: 1000 }, false)
     assert admin.uploads_dir == "/srv/uploads"
     assert admin.max_upload_bytes == 1000
-    assert admin_config(bloodpress.web.Config {}).uploads_dir == ""
-    assert admin_config(bloodpress.web.Config {}).max_upload_bytes == bloodpress.admin.DEFAULT_MAX_UPLOAD_BYTES
+    assert admin_config(bloodpress.web.Config {}, false).uploads_dir == ""
+    assert admin_config(bloodpress.web.Config {}, false).max_upload_bytes == bloodpress.admin.DEFAULT_MAX_UPLOAD_BYTES
+}
+
+test "read-only uploads keep the admin's uploads base but give it no uploads directory" {
+    let site = bloodpress.web.Config { uploads_dir: "/srv/uploads", uploads_prefix: "/media/", max_static_bytes: 1000 }
+    let admin = admin_config(site, true)
+    assert admin.uploads_dir == ""
+    assert admin.uploads_base == "/media"
+    assert admin.max_upload_bytes == 1000
+    assert admin_config(site, false).uploads_dir == "/srv/uploads"
+}
+
+test "read-only uploads keep the request body limit at the default" {
+    let site = bloodpress.web.Config { uploads_dir: "/srv/uploads" }
+    assert request_body_limit(admin_config(site, true)) == DEFAULT_MAX_BODY_BYTES
+    assert request_body_limit(admin_config(site, false)) > DEFAULT_MAX_BODY_BYTES
+}
+
+test "serve parses --uploads-read-only and leaves it off by default" {
+    let .Some(read_only) = parse_serve(["serve", "--db", "site.sqlite", "--uploads", "/srv/uploads", "--uploads-read-only"]) else {
+        assert false
+        return
+    }
+    assert read_only.uploads_read_only
+    assert read_only.uploads == .Some("/srv/uploads")
+    let .Some(writable) = parse_serve(["serve", "--db", "site.sqlite"]) else {
+        assert false
+        return
+    }
+    assert !writable.uploads_read_only
+    assert !Defaults {}.uploads_read_only
 }
 
 test "the request body limit grows to fit uploads only when they are enabled" {
@@ -99,7 +143,7 @@ test "plugin routes answer public requests of any method but never see admin pat
             bloodpress.core.AdminPages.Base,
             bloodpress.web.Settings.Fixed(move bloodpress.web.Config { admin_prefix: bloodpress.admin.PREFIX }),
             std.Log.Null,
-            Server,
+            Server(move open_admin()),
         } {
             assert app_body(http.call(.Get, "/")) == "plugin GET /"
             assert app_body(http.call(.Post, "/contact", "", "a=b")) == "plugin POST /contact"
