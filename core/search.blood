@@ -1,10 +1,20 @@
 /// Full-text search over posts: the `post_search` FTS5 index (schema migration 3), kept in step
-/// with `posts` by `save_post` and `delete_post`.
+/// with `posts` by `save_post` and `delete_post`, and the translation of user input into a safe
+/// FTS5 query.
 ///
 /// The index is maintained here rather than by triggers on `posts`: the indexed text is
 /// `search_text` of each column (tags, comments and entities removed, Greek accents folded), which
 /// SQL cannot compute, so triggers could only index raw HTML.
 namespace bloodpress.core
+
+/// Longest search input turned into index terms, in bytes; the rest is ignored.
+pub const MAX_SEARCH_INPUT_BYTES: u64 = 256
+
+/// Most words of one search used as index terms; later words are ignored.
+pub const MAX_SEARCH_TERMS: u64 = 8
+
+/// Shortest last word, in characters, matched as a prefix.
+priv const MIN_PREFIX_CHARS: u64 = 2
 
 /// Posts read per batch by `reindex_search`, bounding memory on large sites.
 priv const REINDEX_BATCH: i64 = 200
@@ -69,4 +79,34 @@ pub fn ensure_search_index() -> bool needs { sql.Db } fails { sql.Error } {
     if sql"SELECT id FROM posts LIMIT 1".query_opt<IndexedId>()? is .None { return false }
     let _ = reindex_search()?
     true
+}
+
+/// The FTS5 `MATCH` expression for user search `input`, or `.None` when it has no word to look
+/// up. Words are split and folded by the rules `search_text` applies to indexed text, each one is
+/// quoted so FTS5 syntax in the input (`"`, `*`, `-`, `^`, `:`, `OR`, `NOT`, `NEAR`, parentheses)
+/// is only ever text, and they are joined with `AND`: `"καφες" AND "αθην"*`. The last word
+/// matches as a prefix when it has at least two characters, so a partly typed word still finds
+/// its posts. Only the first `MAX_SEARCH_INPUT_BYTES` and `MAX_SEARCH_TERMS` words count.
+pub fn search_match(input: str) -> Option<str> {
+    let cut = input.floor_char_boundary(std.num.min(input.len(), MAX_SEARCH_INPUT_BYTES))
+    let folded: str = ""
+    for c in input[0..cut].chars() { push_word_char(mut folded, c) }
+    let terms: Vec<str> = []
+    let last_chars: u64 = 0
+    for word in folded.split(" ") {
+        if word.is_empty() { continue }
+        terms.push("\"${word.replace("\"", "\"\"")}\"")
+        last_chars = char_count(word)
+        if terms.len() == MAX_SEARCH_TERMS { break }
+    }
+    if terms.is_empty() { return .None }
+    let expr = std.text.join(terms, " AND ")
+    if last_chars >= MIN_PREFIX_CHARS { expr.push("*") }
+    .Some(expr)
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
 }

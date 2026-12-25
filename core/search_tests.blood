@@ -125,3 +125,50 @@ priv fn save_then_fail() needs { sql.Db } fails { sql.Error } {
     let _ = save_post(article(5, "Doomed", ""))?
     fail sql.Error.Usage
 }
+
+test "search input becomes quoted AND terms with a prefix last word" {
+    assert search_match("Καφές Αθήνα") == .Some("\"Καφες\" AND \"Αθηνα\"*")
+    assert search_match("café") == .Some("\"café\"*")
+    assert search_match("cafe a") == .Some("\"cafe\" AND \"a\"")
+    assert search_match("  spaced\t\nout  ") == .Some("\"spaced\" AND \"out\"*")
+    assert search_match("e-mail") == .Some("\"e\" AND \"mail\"*")
+}
+
+test "search input without words has no match expression" {
+    assert search_match("") is .None
+    assert search_match("   \t\n") is .None
+    assert search_match("%") is .None
+    assert search_match("— … !! \"\" ** () -") is .None
+}
+
+test "FTS5 operators in search input are plain words" {
+    assert search_match("foo OR bar") == .Some("\"foo\" AND \"OR\" AND \"bar\"*")
+    assert search_match("NEAR(a b)") == .Some("\"NEAR\" AND \"a\" AND \"b\"")
+    assert search_match("\"exact phrase\" -minus title:x ^start a*") == .Some("\"exact\" AND \"phrase\" AND \"minus\" AND \"title\" AND \"x\" AND \"start\" AND \"a\"")
+    assert search_match("x NOT y AND z") == .Some("\"x\" AND \"NOT\" AND \"y\" AND \"AND\" AND \"z\"")
+    assert search_match("'; DROP TABLE posts; --") == .Some("\"DROP\" AND \"TABLE\" AND \"posts\"*")
+}
+
+test "search input is capped in terms and bytes" {
+    assert search_match("a b c d e f g h i j k l") == .Some("\"a\" AND \"b\" AND \"c\" AND \"d\" AND \"e\" AND \"f\" AND \"g\" AND \"h\"")
+    let long: str = ""
+    for _ in 0..300 { long.push("ά") }
+    let .Some(m) = search_match(long) else { assert false; return }
+    assert m.len() == MAX_SEARCH_INPUT_BYTES + 3
+    let ascii: str = ""
+    for _ in 0..1000 { ascii.push("x ") }
+    assert search_match(ascii) == search_match("x x x x x x x x")
+}
+
+test "every generated match expression is valid FTS5" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate()?
+        let _ = save_post(article(1, "foo OR bar", "NEAR a b"))?
+        let hostile = ["foo OR bar", "NEAR(a b)", "\"", "\"\"\"", "*", "a*b*", "-x", "(x", "x)", "title:foo", "^foo", "foo + bar", "{a b}", "'; DROP TABLE posts; --", "\\\\", "AND", "OR OR", "NOT", "a AND", "ά*", "%_%"]
+        for input in hostile {
+            if search_match(input) is .Some(m) { let _ = indexed_ids(m)? }
+        }
+        assert indexed_ids(search_match("foo OR") ?? "")? == [1]
+        assert indexed_ids(search_match("near") ?? "")? == [1]
+    }
+}
