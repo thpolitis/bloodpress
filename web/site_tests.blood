@@ -568,3 +568,24 @@ test "store failures answer 500 instead of trapping" {
         }
     }
 }
+
+priv layer GoneRedirects: bloodpress.core.Redirects {
+    fn lookup(path: str) -> Option<bloodpress.core.Redirect> fails { sql.Error } {
+        if path == "/removed/" { return .Some(bloodpress.core.Redirect { to: "", status: 410 }) }
+        if path == "/moved/" { return .Some(bloodpress.core.Redirect { to: "/elsewhere/", status: 301 }) }
+        .None
+    }
+}
+
+test "a 410 redirect answers Gone and other redirects still move" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        seed_site(false)?
+        provide { bloodpress.core.Theme.Plain, GoneRedirects, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+            let gone = http.call(.Get, "/removed/")
+            assert gone.status == 410
+            assert body_text(gone).contains("Gone")
+            expect_moved("/moved/", "/elsewhere/")
+            assert http.call(.Get, "/").status == 200
+        }
+    }
+}

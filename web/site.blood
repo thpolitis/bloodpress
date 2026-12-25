@@ -7,6 +7,7 @@ namespace bloodpress.web
 pub const MAX_SEARCH_BYTES: u64 = 256
 
 priv const HTML: str = "text/html; charset=utf-8"
+priv const GONE_PAGE: str = "<!doctype html>\n<meta charset=\"utf-8\">\n<title>Gone</title>\n<h1>Gone</h1>\n<p>This page has been removed.</p>\n"
 priv const RSS: str = "application/rss+xml; charset=UTF-8"
 priv const TEXT: str = "text/plain; charset=utf-8"
 
@@ -72,6 +73,7 @@ priv fn respond(move answer: Answer, base_url: str) -> http.Response needs { blo
 
 priv fn resolve(raw_path: str, raw_query: str, target: Target, cfg: Config) -> Answer needs { sql.Db, bloodpress.core.Redirects } fails { sql.Error, BadRequest } {
     if bloodpress.core.Redirects.lookup(raw_path)? is .Some(r) {
+        if r.status == 410 { return .Document { status: 410, content_type: HTML, body: GONE_PAGE } }
         if is_header_safe(r.to) && !r.to.is_empty() { return .Redirect { to: r.to.clone(), status: redirect_status(r.status) } }
     }
     let requested = target.normalized()
