@@ -1,0 +1,36 @@
+/// Content events: the admin tells `ContentEvents` what it changed after every successful write,
+/// so plugins can purge caches, refresh search indexes or process new media. Events fire after
+/// the write is stored and never for a failed or refused request. A failing handler cannot undo
+/// or fail the write: the admin logs the failure and answers as if the event had been handled.
+namespace bloodpress.core
+
+/// What a successful admin request changed.
+@derive(Eq, Show)
+pub enum ContentChange {
+    /// A post, page or other entry was created or updated: its fields, status (restoring from the
+    /// trash included), terms, meta and plugin editor fields.
+    PostSaved { id: i64, post_type: str }
+    /// An entry was moved to the trash or deleted permanently.
+    PostDeleted { id: i64, post_type: str }
+    /// A category or tag was created, renamed, moved or deleted, or saving a post created tags.
+    TermsChanged
+    /// A file was uploaded and recorded as attachment `attachment_id`. `path` is the file on
+    /// disk, `url` its public URL (absolute when the site URL is known), `mime` its media type.
+    MediaUploaded { attachment_id: i64, path: str, url: str, mime: str }
+    /// Site settings were saved.
+    OptionsChanged
+    /// A user was created or their profile, role or password changed.
+    UsersChanged
+    /// A plugin admin screen under slug `slug` accepted a request other than `GET` or `HEAD`.
+    PluginChanged { slug: str }
+}
+
+/// Receives every `ContentChange`. A plugin layer handles what it cares about and forwards every
+/// change to the outer `ContentEvents`, so each plugin in the stack hears each event.
+pub service ContentEvents default ContentEvents.Base {
+    fn changed(change: ContentChange) fails { sql.Error };
+}
+
+pub layer ContentEvents.Base: ContentEvents {
+    fn changed(change: ContentChange) fails { sql.Error } {}
+}
