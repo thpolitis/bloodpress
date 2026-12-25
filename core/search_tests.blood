@@ -1,0 +1,127 @@
+namespace bloodpress.core
+
+@derive(sql.Row, Copy)
+priv struct MatchedId {
+    priv id: i64
+}
+
+/// Post IDs whose index entry matches the raw FTS5 expression `m`, ascending.
+priv fn indexed_ids(m: str) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT rowid AS id FROM post_search WHERE post_search MATCH $m ORDER BY rowid".query_as<MatchedId>()?
+    let ids: Vec<i64> = []
+    for r in rows { ids.push(r.id) }
+    ids
+}
+
+priv fn article(id: i64, title: str, content: str) -> Post {
+    Post { id, kind: "post", status: "publish", slug: "p$id", title: title.clone(), content: content.clone(), published_at: "2026-01-01 10:00:00" }
+}
+
+test "saving a post indexes its plain text" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate()?
+        let _ = save_post(Post { excerpt: "Short <em>summary</em>", ..article(1, "Morning &amp; welcome", "<!-- wp:paragraph --><p class=\"lead\">Body text</p><!-- /wp:paragraph -->") })?
+        assert indexed_ids("\"welcome\"")? == [1]
+        assert indexed_ids("\"summary\"")? == [1]
+        assert indexed_ids("\"body\" AND \"text\"")? == [1]
+        assert indexed_ids("\"lead\"")?.is_empty()
+        assert indexed_ids("\"wp\"")?.is_empty()
+        assert indexed_ids("\"amp\"")?.is_empty()
+    }
+}
+
+test "updating and deleting a post keep the index in sync" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate()?
+        let _ = save_post(article(1, "Original title", "first body"))?
+        let _ = save_post(article(2, "Other", "first body"))?
+        let _ = save_post(article(1, "Renamed", "second body"))?
+        assert indexed_ids("\"original\"")?.is_empty()
+        assert indexed_ids("\"renamed\"")? == [1]
+        assert indexed_ids("\"first\"")? == [2]
+        delete_post(2)?
+        assert indexed_ids("\"first\"")?.is_empty()
+        assert indexed_ids("\"body\"")? == [1]
+        delete_post(999)?
+        let fresh = save_post(article(0, "Brand new", ""))?
+        assert indexed_ids("\"brand\"")? == [fresh]
+    }
+}
+
+test "the tokenizer alone does not fold Greek accents, search text does" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate()?
+        let _ = sql"INSERT INTO post_search (rowid, title, excerpt, content) VALUES (900, 'Καφές', '', 'café')".exec()?
+        assert indexed_ids("\"καφες\"")?.is_empty()
+        assert indexed_ids("\"cafe\"")? == [900]
+        let _ = save_post(article(1, "Καφές στην Αθήνα", "ΆΈΉΊΌΎΏ"))?
+        assert indexed_ids("\"καφες\"")? == [1]
+        assert indexed_ids("\"ΑΘΗΝΑ\"")? == [1]
+        assert indexed_ids("\"αεηιουω\"")? == [1]
+    }
+}
+
+test "reindex rebuilds the index and is idempotent" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate()?
+        for i in 1..=450 {
+            let id = i.to_i64()
+            let _ = save_post(article(id, "Post $id", if id % 3 == 0 { "fizz" } else { "plain" }))?
+        }
+        let _ = sql"INSERT INTO post_search (rowid, title, excerpt, content) VALUES (9000, 'stale', '', '')".exec()?
+        assert reindex_search()? == 450
+        assert indexed_ids("\"stale\"")?.is_empty()
+        assert indexed_ids("\"fizz\"")?.len() == 150
+        assert reindex_search()? == 450
+        assert indexed_ids("\"fizz\"")?.len() == 150
+        assert indexed_ids("\"post\"")?.len() == 450
+    }
+}
+
+test "migrating an existing site backfills the index" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let before = migrations()
+        assert sql.migrate(before.view_of()[0..2])? == 2
+        let _ = sql"INSERT INTO posts (id, kind, status, title, content) VALUES (7, 'post', 'publish', 'Legacy Καφές', '<p>old body</p>')".exec()?
+        assert migrate()? == 1
+        assert indexed_ids("\"legacy\" AND \"καφες\"")? == [7]
+        assert !ensure_search_index()?
+        let _ = sql"DELETE FROM post_search".exec()?
+        assert ensure_search_index()?
+        assert indexed_ids("\"old\"")? == [7]
+        assert migrate()? == 0
+    }
+}
+
+test "an empty site needs no backfill" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        assert migrate()? == 3
+        assert !ensure_search_index()?
+        assert reindex_search()? == 0
+    }
+}
+
+test "saving inside an outer transaction rolls back with it" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate()?
+        let r = try sql.tx_write { mut tx =>
+            provide { sql.InTx(tx.id()) } {
+                save_then_fail()?
+            }
+        }
+        assert r is .Err(sql.Error.Usage)
+        assert post(5)? is .None
+        assert indexed_ids("\"doomed\"")?.is_empty()
+        sql.tx_write { mut tx =>
+            provide { sql.InTx(tx.id()) } {
+                let _ = save_post(article(6, "Kept", ""))?
+            }
+        }?
+        assert indexed_ids("\"kept\"")? == [6]
+    }
+}
+
+priv fn save_then_fail() needs { sql.Db } fails { sql.Error } {
+    let _ = save_post(article(5, "Doomed", ""))?
+    fail sql.Error.Usage
+}

@@ -96,8 +96,19 @@ pub fn like_pattern(text: str) -> str {
     out
 }
 
-/// Inserts `p` (a new ID when `p.id == 0`) or replaces the row with `p.id`; returns the ID.
+/// Inserts `p` (a new ID when `p.id == 0`) or replaces the row with `p.id`, updating its search
+/// index entry in the same transaction; returns the ID.
 pub fn save_post(p: Post) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let id = write_post(p)?
+            index_post(id, p.title, p.excerpt, p.content)?
+            id
+        }
+    }?
+}
+
+priv fn write_post(p: Post) -> i64 needs { sql.Db } fails { sql.Error } {
     let kind = p.kind.clone()
     let status = p.status.clone()
     let slug = p.slug.clone()
@@ -129,11 +140,20 @@ pub fn save_post(p: Post) -> i64 needs { sql.Db } fails { sql.Error } {
         """.returning_one<InsertedId>()?.id
 }
 
-/// Deletes the post with `id` together with its meta and term links.
+/// Deletes the post with `id` together with its meta, term links and search index entry.
 pub fn delete_post(id: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            remove_post(id)?
+        }
+    }?
+}
+
+priv fn remove_post(id: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql"DELETE FROM post_meta WHERE post_id = $id".exec()?
     let _ = sql"DELETE FROM post_terms WHERE post_id = $id".exec()?
     let _ = sql"DELETE FROM posts WHERE id = $id".exec()?
+    unindex_post(id)?
 }
 
 /// The first value of `key` on post `post_id`.

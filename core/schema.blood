@@ -6,12 +6,16 @@ pub fn migrations() -> Vec<sql.Migration> {
     [
         sql.Migration { version: 1, name: "content", up: SCHEMA_V1 },
         sql.Migration { version: 2, name: "meta_value_lookup", up: "CREATE INDEX post_meta_key_value ON post_meta(key, value)" },
+        sql.Migration { version: 3, name: "post_search", up: SCHEMA_V3 },
     ]
 }
 
-/// Applies pending migrations and returns how many ran.
+/// Applies pending migrations and returns how many ran, then fills the search index when it is
+/// empty while posts exist (right after migration 3 on an existing site; see `reindex_search`).
 pub fn migrate() -> u64 needs { sql.Db } fails { sql.Error } {
-    sql.migrate(migrations())?
+    let ran = sql.migrate(migrations())?
+    let _ = ensure_search_index()?
+    ran
 }
 
 /// Posts, pages, attachments and menu items share `posts`, keyed by their WordPress IDs so
@@ -117,4 +121,17 @@ const SCHEMA_V1: str = """
         expires_at TEXT NOT NULL
     );
     CREATE INDEX sessions_user ON sessions(user_id)
+    """
+
+/// Full-text index over every post's title, excerpt and content as `search_text`. Contentless
+/// (`content=''`) because the indexed text is derived in Blood and never read back;
+/// `contentless_delete=1` lets `save_post` and `delete_post` drop a row by ID. The rowid is the
+/// post ID. `unicode61 remove_diacritics 2` folds case and Latin accents; Greek accents are
+/// folded by `search_text` before indexing.
+const SCHEMA_V3: str = """
+    CREATE VIRTUAL TABLE post_search USING fts5(
+        title, excerpt, content,
+        content='', contentless_delete=1,
+        tokenize='unicode61 remove_diacritics 2'
+    )
     """

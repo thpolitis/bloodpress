@@ -1,0 +1,72 @@
+/// Full-text search over posts: the `post_search` FTS5 index (schema migration 3), kept in step
+/// with `posts` by `save_post` and `delete_post`.
+///
+/// The index is maintained here rather than by triggers on `posts`: the indexed text is
+/// `search_text` of each column (tags, comments and entities removed, Greek accents folded), which
+/// SQL cannot compute, so triggers could only index raw HTML.
+namespace bloodpress.core
+
+/// Posts read per batch by `reindex_search`, bounding memory on large sites.
+priv const REINDEX_BATCH: i64 = 200
+
+@derive(sql.Row)
+priv struct SearchSource {
+    priv id: i64
+    priv title: str
+    priv excerpt: str
+    priv content: str
+}
+
+@derive(sql.Row, Copy)
+priv struct IndexedId {
+    priv id: i64
+}
+
+/// Replaces post `id`'s index entry with its current title, excerpt and content.
+priv fn index_post(id: i64, title: str, excerpt: str, content: str) needs { sql.Db } fails { sql.Error } {
+    let indexed_title = search_text(title)
+    let indexed_excerpt = search_text(excerpt)
+    let indexed_content = search_text(content)
+    unindex_post(id)?
+    let _ = sql"INSERT INTO post_search (rowid, title, excerpt, content) VALUES ($id, $indexed_title, $indexed_excerpt, $indexed_content)".exec()?
+}
+
+priv fn unindex_post(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM post_search WHERE rowid = $id".exec()?
+}
+
+/// Rebuilds the search index from every row of `posts` in one transaction and returns how many
+/// posts it indexed. Idempotent; run it after writing `posts` other than through `save_post`.
+pub fn reindex_search() -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            rebuild_search_index()?
+        }
+    }?
+}
+
+priv fn rebuild_search_index() -> u64 needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM post_search".exec()?
+    let indexed: u64 = 0
+    let after: i64 = std.i64.MIN
+    let size = REINDEX_BATCH
+    loop {
+        let batch = sql"SELECT id, title, excerpt, content FROM posts WHERE id > $after ORDER BY id LIMIT $size".query_as<SearchSource>()?
+        if batch.is_empty() { break }
+        for p in batch {
+            index_post(p.id, p.title, p.excerpt, p.content)?
+            after = p.id
+        }
+        indexed += batch.len()
+    }
+    indexed
+}
+
+/// Runs `reindex_search` when posts exist but the index holds none (a site migrated to schema 3,
+/// or one whose first backfill was interrupted); true when it did.
+pub fn ensure_search_index() -> bool needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT rowid AS id FROM post_search LIMIT 1".query_opt<IndexedId>()? is .Some { return false }
+    if sql"SELECT id FROM posts LIMIT 1".query_opt<IndexedId>()? is .None { return false }
+    let _ = reindex_search()?
+    true
+}

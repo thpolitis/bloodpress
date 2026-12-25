@@ -6,7 +6,7 @@ priv fn published(id: i64, slug: str, at: str) -> Post {
 
 test "posts round-trip and list newest first" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        assert migrate()? == 2
+        assert migrate()? == 3
         assert save_post(published(10, "older", "2026-01-01 10:00:00"))? == 10
         assert save_post(published(20, "newer", "2026-02-01 10:00:00"))? == 20
         let draft = Post { title: "Draft", ..published(0, "draft", "2026-03-01 10:00:00") }
