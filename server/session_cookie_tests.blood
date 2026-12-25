@@ -1,0 +1,83 @@
+namespace bloodpress.server
+
+/// Password hashing cheap enough for tests.
+priv const FAST_HASH: bloodpress.admin.HashParams = bloodpress.admin.HashParams { mem_kib: 64, iterations: 1, parallelism: 1 }
+
+/// Every `Set-Cookie` value on `r`.
+priv fn set_cookie_values(r: http.Response) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in r.headers.split("\r\n") {
+        if std.text.lower(line).starts_with("set-cookie:") { out.push(line[11..].trim()) }
+    }
+    out
+}
+
+/// Keeps every cookie `r` sets in `jar` as a browser would for a plain-http `localhost` answer to
+/// `path`.
+priv fn keep_cookies(mut jar: http.CookieJar, r: http.Response, path: str, now: i64) {
+    for value in set_cookie_values(r) {
+        let _ = jar.store_set_cookie("localhost", path, false, value, now)
+    }
+}
+
+/// The `Cookie` request header `jar` sends to `path` on `localhost`, or `""` when it sends none.
+priv fn cookie_header_for(jar: http.CookieJar, path: str, now: i64) -> str {
+    if jar.cookie_header("localhost", path, false, now) is .Some(value) { "Cookie: $value" } else { "" }
+}
+
+/// The `value` of the `<input name="field">` in `html`, or `""`.
+priv fn field_value(html: str, field: str) -> str {
+    let marker: str = "name=\"$field\" value=\""
+    let .Some(at) = (try html.find(marker)).ok() else { return "" }
+    let rest: str = html[at + marker.len()..].clone()
+    let .Some(end) = (try rest.find("\"")).ok() else { return "" }
+    rest[0..end].clone()
+}
+
+test "a browser signed in through the admin is the viewer of public pages, which bypass the cache" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        seed_cached_site()?
+        let admin_id: i64 = bloodpress.admin.insert_user(bloodpress.admin.NewUser { login: "boss", email: "boss@example.com", password: "correct horse", role: "administrator" }, FAST_HASH)?
+        let now: i64 = bloodpress.admin.now_epoch()
+        let jar: http.CookieJar = http.CookieJar.new()?
+        provide {
+            bloodpress.core.Theme.Plain,
+            bloodpress.core.Redirects.Base,
+            bloodpress.core.Routes.Base,
+            bloodpress.core.AdminPages.Base,
+            bloodpress.core.ContentEvents.Base,
+            MemoryCache,
+            bloodpress.core.SearchEngine.Fts,
+            bloodpress.core.ResponseFilter.Base,
+            ToolbarFilter,
+            bloodpress.web.Settings.Fixed(move cached_site_config()),
+            std.Log.Null,
+            Server(move bloodpress.admin.Config { hash: FAST_HASH, ..open_admin() }),
+        } {
+            assert cache_state(http.call(.Get, "/")) == "miss"
+            let login_path: str = "${bloodpress.admin.PREFIX}/login"
+            let form = http.call(.Get, login_path)
+            keep_cookies(mut jar, form, login_path, now)
+            let csrf: str = field_value(app_body(form), "_login_csrf")
+            let answer = http.call(.Post, login_path, cookie_header_for(jar, login_path, now), "_login_csrf=$csrf&log=boss&pwd=correct+horse")
+            assert answer.status == 303
+            keep_cookies(mut jar, answer, login_path, now)
+
+            let cookie: str = cookie_header_for(jar, "/", now)
+            assert cookie.contains("${bloodpress.admin.SESSION_COOKIE}=")
+            assert !cookie.contains(bloodpress.admin.LOGIN_CSRF_COOKIE)
+            let home = http.call(.Get, "/", cookie)
+            assert home.header("X-Filtered") == .Some("GET /? 200 text/html; charset=utf-8 hit=false viewer=$admin_id admin=true")
+            assert cache_state(home) == "bypass"
+            assert http.call(.Get, "${bloodpress.admin.PREFIX}/", cookie_header_for(jar, "${bloodpress.admin.PREFIX}/", now)).status == 200
+
+            let dashboard = http.call(.Get, "${bloodpress.admin.PREFIX}/", cookie)
+            let token: str = field_value(app_body(dashboard), bloodpress.admin.CSRF_FIELD)
+            let out = http.call(.Post, "${bloodpress.admin.PREFIX}/logout", cookie, "${bloodpress.admin.CSRF_FIELD}=$token")
+            assert out.status == 303
+            keep_cookies(mut jar, out, "${bloodpress.admin.PREFIX}/logout", now)
+            assert cookie_header_for(jar, "/", now) == ""
+            assert cache_state(http.call(.Get, "/")) == "hit"
+        }
+    }
+}

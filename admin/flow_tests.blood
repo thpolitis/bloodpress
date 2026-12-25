@@ -59,7 +59,7 @@ test "login, dashboard, create, edit, trash, restore, delete, logout" {
         let out: http.Response = post("/bp-admin/logout", cookie, "_csrf=$token")?
         assert out.status == 303
         assert cookie_value(out, SESSION_COOKIE) == ""
-        assert set_cookies(out).len() == 1
+        assert set_cookies(out).len() == 2
         assert get("/bp-admin/", cookie)?.status == 303
     }
 }
@@ -110,9 +110,9 @@ test "session cookie attributes" {
         assert location_of(answer) == "/bp-admin/settings"
         let session_line: str = ""
         for c in set_cookies(answer) {
-            if c.starts_with("bp_session=") { session_line = c.clone() }
+            if c.starts_with("bp_session=") && session_line.is_empty() { session_line = c.clone() }
         }
-        assert find_text(session_line, "Path=/bp-admin") is .Some(_)
+        assert find_text(session_line, "Path=/;") is .Some(_) || session_line.ends_with("Path=/")
         assert find_text(session_line, "HttpOnly") is .Some(_)
         assert find_text(session_line, "SameSite=Lax") is .Some(_)
         assert find_text(session_line, "Max-Age=1209600") is .Some(_)

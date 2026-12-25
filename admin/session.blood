@@ -1,5 +1,5 @@
 /// Login sessions and CSRF tokens. The browser holds a 32-byte random token (base64url) in the
-/// `bp_session` cookie; the database holds only its SHA-256 hex. CSRF tokens are an HMAC of the
+/// site-wide `bp_session` cookie; the database holds only its SHA-256 hex. CSRF tokens are an HMAC of the
 /// session token, so they need no storage and die with the session.
 namespace bloodpress.admin
 
@@ -113,7 +113,25 @@ pub fn cookie_secure(req: http.Request, cfg: Config) -> bool {
 
 /// A `Set-Cookie` value for `name` scoped to `PREFIX`; `max_age` 0 deletes the cookie.
 pub fn admin_cookie(name: str, value: str, secure: bool, max_age: u64) -> str {
-    let attrs: http.CookieOptions = http.CookieOptions { http_only: true, secure, same_site: .Lax, path: PREFIX, max_age: .Some(max_age) }
+    scoped_cookie(name, value, secure, max_age, PREFIX)
+}
+
+/// A `Set-Cookie` value for the session cookie. Like WordPress's logged-in cookie it covers the
+/// whole site (`Path=/`), so public pages see who is signed in; `max_age` 0 deletes it.
+pub fn session_cookie(value: str, secure: bool, max_age: u64) -> str {
+    scoped_cookie(SESSION_COOKIE, value, secure, max_age, "/")
+}
+
+/// A `Set-Cookie` value deleting a session cookie scoped to `PREFIX`, as bloodpress 0.5.0 and
+/// earlier set it. Browsers send the longer path first, so a leftover one would shadow the
+/// site-wide cookie on admin pages; login and logout delete it.
+pub fn legacy_session_cookie_removal(secure: bool) -> str {
+    admin_cookie(SESSION_COOKIE, "", secure, 0)
+}
+
+/// A `HttpOnly`, `SameSite=Lax` `Set-Cookie` value for `name` under `path`.
+priv fn scoped_cookie(name: str, value: str, secure: bool, max_age: u64, path: str) -> str {
+    let attrs: http.CookieOptions = http.CookieOptions { http_only: true, secure, same_site: .Lax, path: path.clone(), max_age: .Some(max_age) }
     http.Cookie.format(name, value, attrs) ?? ""
 }
 

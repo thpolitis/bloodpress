@@ -1,0 +1,93 @@
+namespace bloodpress.admin
+
+/// The `Path` attribute of the `Set-Cookie` value `line`, or `""`.
+priv fn cookie_path(line: str) -> str {
+    for part in line.split(";") {
+        let attr: str = part.trim()
+        if attr.starts_with("Path=") { return attr[5..].clone() }
+    }
+    ""
+}
+
+/// The `Set-Cookie` values on `r` for cookie `name`.
+priv fn cookies_named(r: http.Response, name: str) -> Vec<str> {
+    let prefix: str = "$name="
+    let out: Vec<str> = []
+    for c in set_cookies(r) {
+        if c.starts_with(prefix) { out.push(c.clone()) }
+    }
+    out
+}
+
+/// The login answer for `admin` under `cfg`.
+priv fn login_answer(cfg: Config) -> http.Response needs { sql.Db, bloodpress.core.AdminPages, bloodpress.core.ContentEvents, std.Log, std.sys.Clock, std.sys.Random } fails { std.NotFound } {
+    let form: http.Response = handle_with(cfg, build_request("GET", "/bp-admin/login", "", "")?)
+    let token: str = cookie_value(form, LOGIN_CSRF_COOKIE)
+    handle_with(cfg, build_request("POST", "/bp-admin/login", "$LOGIN_CSRF_COOKIE=$token", "_login_csrf=$token&log=admin&pwd=correct+horse")?)
+}
+
+test "the session cookie covers the whole site and the login expires the admin-scoped one" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null } {
+        set_test_time()
+        seed_site()?
+        let form: http.Response = get("/bp-admin/login", "")?
+        let csrf: Vec<str> = cookies_named(form, LOGIN_CSRF_COOKIE)
+        assert csrf.len() == 1 && cookie_path(csrf[0]) == PREFIX
+        let answer: http.Response = login_answer(test_config())?
+        assert answer.status == 303
+        let lines: Vec<str> = cookies_named(answer, SESSION_COOKIE)
+        assert lines.len() == 2
+        let live: str = lines[0].clone()
+        assert cookie_path(live) == "/"
+        assert is_token_shape(cookie_value(answer, SESSION_COOKIE))
+        assert find_text(live, "HttpOnly") is .Some(_)
+        assert find_text(live, "SameSite=Lax") is .Some(_)
+        assert find_text(live, "Max-Age=1209600") is .Some(_)
+        assert find_text(live, "Secure") is .None
+        // a cookie left at the admin prefix would shadow the new one on admin pages
+        let legacy: str = lines[1].clone()
+        assert legacy.starts_with("$SESSION_COOKIE=;")
+        assert cookie_path(legacy) == PREFIX
+        assert find_text(legacy, "Max-Age=0") is .Some(_)
+        let csrf_cleared: Vec<str> = cookies_named(answer, LOGIN_CSRF_COOKIE)
+        assert csrf_cleared.len() == 1 && cookie_path(csrf_cleared[0]) == PREFIX
+    }
+}
+
+test "session cookies are Secure when the config asks for it" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null } {
+        set_test_time()
+        seed_site()?
+        let cfg: Config = Config { cookie_security: .Always, ..test_config() }
+        let answer: http.Response = login_answer(cfg)?
+        let lines: Vec<str> = cookies_named(answer, SESSION_COOKIE)
+        assert lines.len() == 2
+        for line in lines {
+            assert find_text(line, "; Secure") is .Some(_)
+            assert find_text(line, "HttpOnly") is .Some(_)
+            assert find_text(line, "SameSite=Lax") is .Some(_)
+        }
+    }
+}
+
+test "logout expires the session cookie at the site root and at the admin prefix" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null } {
+        set_test_time()
+        seed_site()?
+        let cookie: str = login_as("admin", "correct horse")?
+        let token: str = csrf_for("/bp-admin/", cookie)?
+        let out: http.Response = post("/bp-admin/logout", cookie, "_csrf=$token")?
+        assert out.status == 303
+        let lines: Vec<str> = cookies_named(out, SESSION_COOKIE)
+        assert lines.len() == 2
+        let paths: Vec<str> = []
+        for line in lines {
+            assert line.starts_with("$SESSION_COOKIE=;")
+            assert find_text(line, "Max-Age=0") is .Some(_)
+            assert find_text(line, "HttpOnly") is .Some(_)
+            paths.push(cookie_path(line))
+        }
+        assert paths.contains("/") && paths.contains(PREFIX)
+        assert get("/bp-admin/", cookie)?.status == 303
+    }
+}

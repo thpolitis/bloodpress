@@ -88,7 +88,8 @@ pub fn login_submit(cfg: Config, req: http.Request) -> http.Response
     let secure: bool = cookie_secure(req, cfg)
     let max_age: u64 = (cfg.session_days * 86400).to_u64()
     redirect(safe_next(f.get("next")))
-        .with_added_header("Set-Cookie", admin_cookie(SESSION_COOKIE, token, secure, max_age))
+        .with_added_header("Set-Cookie", session_cookie(token, secure, max_age))
+        .with_added_header("Set-Cookie", legacy_session_cookie_removal(secure))
         .with_added_header("Set-Cookie", admin_cookie(LOGIN_CSRF_COOKIE, "", secure, 0))
 }
 
@@ -100,11 +101,14 @@ pub fn logout_confirm(auth: Auth) -> http.Response {
     page_finish(move b, 200)
 }
 
-/// Deletes the session, clears the cookie and returns to the login form.
+/// Deletes the session, clears the cookie (and any left at the admin prefix) and returns to the
+/// login form.
 pub fn logout_submit(cfg: Config, req: http.Request, auth: Auth) -> http.Response needs { sql.Db } fails { sql.Error } {
     end_session(auth.token)?
+    let secure: bool = cookie_secure(req, cfg)
     redirect(admin_url("/login?msg=logged_out"))
-        .with_added_header("Set-Cookie", admin_cookie(SESSION_COOKIE, "", cookie_secure(req, cfg), 0))
+        .with_added_header("Set-Cookie", session_cookie("", secure, 0))
+        .with_added_header("Set-Cookie", legacy_session_cookie_removal(secure))
 }
 
 /// The user `login` names: by login, else by email when it looks like one and matches exactly one user.
