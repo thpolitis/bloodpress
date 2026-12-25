@@ -1,0 +1,321 @@
+/// `multipart/form-data` request bodies (RFC 7578): the boundary from `Content-Type` (RFC 2046
+/// §5.1.1) and the parts with their `Content-Disposition` names and file names. Pure and bounded:
+/// every limit is checked before the bytes it guards are copied, and hostile input ends in a
+/// `MultipartError`, never a trap.
+namespace bloodpress.admin
+
+/// RFC 2046 caps a boundary at 70 characters.
+pub const MAX_BOUNDARY_BYTES: u64 = 70
+
+/// Caps on one multipart body.
+@derive(Copy, Eq, Show)
+pub struct MultipartLimits {
+    /// The whole body, preamble and epilogue included.
+    pub max_total_bytes: u64 = 1_114_112
+    pub max_parts: u64 = 16
+    /// The header block of one part, its closing blank line included.
+    pub max_header_bytes: u64 = 8192
+    /// The content of a part without a `filename` (a plain form field).
+    pub max_field_bytes: u64 = 65536
+    /// The content of a part with a `filename`.
+    pub max_file_bytes: u64 = 1_048_576
+}
+
+/// What kind of malformation or excess a `MultipartError` reports.
+@derive(Copy, Eq, Show)
+pub enum MultipartFault {
+    /// The request's media type is not `multipart/form-data`.
+    NotMultipart
+    /// The `boundary` parameter is missing, repeated or not an RFC 2046 boundary.
+    BadBoundary
+    /// The body is longer than `max_total_bytes`.
+    TooLarge
+    TooManyParts
+    HeaderTooLarge
+    FieldTooLarge
+    FileTooLarge
+    /// No line opens with the boundary.
+    MissingDelimiter
+    /// A boundary line goes on with something other than `--`, blanks or a line break.
+    BadDelimiter
+    /// A header line without a colon or with a bad name, a control byte, folding or a repeat.
+    BadHeader
+    /// `Content-Disposition` is missing, not `form-data`, has malformed or repeated parameters,
+    /// or names no field.
+    BadDisposition
+    /// A part's headers are not UTF-8.
+    BadEncoding
+    /// The body ends before the closing boundary.
+    Unterminated
+}
+
+/// A refused multipart body: `at` is the byte offset where reading stopped.
+@derive(Copy, Eq, Show)
+pub struct MultipartError {
+    pub fault: MultipartFault
+    pub at: u64
+}
+
+/// One part of a submitted form.
+@derive(Eq, Show)
+pub struct MultipartPart {
+    pub name: str
+    /// The `filename` parameter when sent; empty for a file input left blank. `filename*` is
+    /// ignored, as RFC 7578 §4.2 asks.
+    pub filename: Option<str>
+    /// The lowercase media type of the part's `Content-Type` without parameters, or `""`.
+    pub content_type: str
+    pub data: Vec<u8>
+}
+
+/// The boundary of a `multipart/form-data` `Content-Type` value (token or quoted string).
+pub fn multipart_boundary(content_type: str) -> str fails { MultipartError } {
+    let semi: u64 = content_type.find(";") ?? content_type.len()
+    let media: str = std.text.lower(content_type[0..semi].trim())
+    if media != "multipart/form-data" { fail MultipartError { fault: .NotMultipart, at: 0 } }
+    let params: Vec<(str, str)> = header_params(content_type, semi, .BadBoundary, 0)?
+    let found: Option<str> = .None
+    for p in params {
+        if p.0 != "boundary" { continue }
+        if found is .Some(_) { fail MultipartError { fault: .BadBoundary, at: 0 } }
+        found = .Some(p.1.clone())
+    }
+    let .Some(boundary) = found else { fail MultipartError { fault: .BadBoundary, at: 0 } }
+    if !is_valid_boundary(boundary) { fail MultipartError { fault: .BadBoundary, at: 0 } }
+    boundary
+}
+
+/// Whether `b` is 1 to 70 RFC 2046 `bchars` and does not end in a space.
+pub fn is_valid_boundary(b: str) -> bool {
+    let n: u64 = b.len()
+    if n == 0 || n > MAX_BOUNDARY_BYTES || b.byte(n - 1) == ' ' { return false }
+    for i in 0..n {
+        if !is_bchar(b.byte(i)) { return false }
+    }
+    true
+}
+
+/// The parts of `body`, delimited by `boundary`, in order. The preamble before the first
+/// boundary line and the epilogue after the closing one are ignored.
+pub fn parse_multipart(body: [u8], boundary: str, limits: MultipartLimits) -> Vec<MultipartPart> fails { MultipartError } {
+    let n: u64 = body.len()
+    if n > limits.max_total_bytes { fail MultipartError { fault: .TooLarge, at: limits.max_total_bytes } }
+    if !is_valid_boundary(boundary) { fail MultipartError { fault: .BadBoundary, at: 0 } }
+    let dash: std.bytes.Bytes = std.bytes.Bytes.new()
+    dash.push_str("--")
+    dash.push_str(boundary)
+    let delim: std.bytes.Bytes = std.bytes.Bytes.new()
+    delim.push_str("\r\n--")
+    delim.push_str(boundary)
+    let i: u64 = 0
+    if std.bytes.starts_with(body, dash) {
+        i = dash.len()
+    } else {
+        let first: u64 = std.bytes.find(body, 0, n, delim)
+        if first == n { fail MultipartError { fault: .MissingDelimiter, at: n } }
+        i = first + delim.len()
+    }
+    let parts: Vec<MultipartPart> = []
+    while true {
+        if i + 2 <= n && body[i] == '-' && body[i + 1] == '-' { return parts }
+        while i < n && (body[i] == ' ' || body[i] == '\t') { i += 1 }
+        if i + 2 > n { fail MultipartError { fault: .Unterminated, at: n } }
+        if body[i] != '\r' || body[i + 1] != '\n' { fail MultipartError { fault: .BadDelimiter, at: i } }
+        i += 2
+        if parts.len() >= limits.max_parts { fail MultipartError { fault: .TooManyParts, at: i } }
+        let head_start: u64 = i
+        let content_start: u64 = head_start
+        let head_end: u64 = head_start
+        if i + 2 <= n && body[i] == '\r' && body[i + 1] == '\n' {
+            content_start = i + 2
+        } else {
+            let window: u64 = if n - i > limits.max_header_bytes { i + limits.max_header_bytes } else { n }
+            let blank: u64 = std.bytes.find(body, i, window, b"\r\n\r\n")
+            if blank == window {
+                let fault: MultipartFault = if window == n { .Unterminated } else { .HeaderTooLarge }
+                fail MultipartError { fault, at: window }
+            }
+            head_end = blank
+            content_start = blank + 4
+        }
+        let head: PartHead = parse_part_head(body[head_start..head_end], head_start)?
+        let end: u64 = std.bytes.find(body, content_start, n, delim)
+        if end == n { fail MultipartError { fault: .Unterminated, at: n } }
+        let is_file: bool = head.filename is .Some(_)
+        let cap: u64 = if is_file { limits.max_file_bytes } else { limits.max_field_bytes }
+        if end - content_start > cap {
+            fail MultipartError { fault: if is_file { .FileTooLarge } else { .FieldTooLarge }, at: content_start + cap }
+        }
+        parts.push(MultipartPart { name: head.name, filename: head.filename, content_type: head.content_type, data: body[content_start..end].to_vec() })
+        i = end + delim.len()
+    }
+    parts
+}
+
+/// The position of the first part named `name`, or `None`.
+pub fn multipart_find(parts: Vec<MultipartPart>, name: str) -> Option<u64> {
+    for i in 0..parts.len() {
+        if parts[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// The text of the first part named `name` that is not a file, or `""` when there is none or
+/// it is not UTF-8.
+pub fn multipart_text(parts: Vec<MultipartPart>, name: str) -> str {
+    for p in parts {
+        if p.name == name && p.filename is .None { return std.bytes.to_str(p.data) ?? "" }
+    }
+    ""
+}
+
+/// What the headers of one part say.
+priv struct PartHead {
+    priv name: str
+    priv filename: Option<str>
+    priv content_type: str
+}
+
+/// Reads the header block of a part (`block` excludes the closing blank line; `at` is its
+/// offset in the body, for errors).
+priv fn parse_part_head(block: [u8], at: u64) -> PartHead fails { MultipartError } {
+    let text: str = std.text.from_utf8_slice(block) catch {
+        std.Malformed { .. } => fail MultipartError { fault: .BadEncoding, at },
+    }
+    let disposition: Option<str> = .None
+    let content_type: Option<str> = .None
+    let lines: Vec<str> = if text.is_empty() { [] } else { text.split("\r\n") }
+    for line in lines {
+        if line.is_empty() || line.byte(0) == ' ' || line.byte(0) == '\t' { fail MultipartError { fault: .BadHeader, at } }
+        for k in 0..line.len() {
+            let c: u8 = line.byte(k)
+            if (c < 0x20 && c != '\t') || c == 0x7f { fail MultipartError { fault: .BadHeader, at } }
+        }
+        let .Some(colon) = find_text(line, ":") else { fail MultipartError { fault: .BadHeader, at } }
+        if colon == 0 { fail MultipartError { fault: .BadHeader, at } }
+        for k in 0..colon {
+            if !is_token_byte(line.byte(k)) { fail MultipartError { fault: .BadHeader, at } }
+        }
+        let name: str = std.text.lower(line[0..colon])
+        let value: str = line[colon + 1..].trim()
+        if name == "content-disposition" {
+            if disposition is .Some(_) { fail MultipartError { fault: .BadHeader, at } }
+            disposition = .Some(value)
+        } else if name == "content-type" {
+            if content_type is .Some(_) { fail MultipartError { fault: .BadHeader, at } }
+            content_type = .Some(value)
+        }
+    }
+    let .Some(cd) = disposition else { fail MultipartError { fault: .BadDisposition, at } }
+    let (field, filename) = parse_disposition(cd, at)?
+    PartHead { name: field, filename, content_type: media_type_of(content_type ?? "", at)? }
+}
+
+/// The field name and optional file name of a `Content-Disposition: form-data` value.
+priv fn parse_disposition(value: str, at: u64) -> (str, Option<str>) fails { MultipartError } {
+    let semi: u64 = value.find(";") ?? value.len()
+    if std.text.lower(value[0..semi].trim()) != "form-data" { fail MultipartError { fault: .BadDisposition, at } }
+    let field: Option<str> = .None
+    let filename: Option<str> = .None
+    for p in header_params(value, semi, .BadDisposition, at)? {
+        if p.0 == "name" {
+            if field is .Some(_) { fail MultipartError { fault: .BadDisposition, at } }
+            field = .Some(p.1.clone())
+        } else if p.0 == "filename" {
+            if filename is .Some(_) { fail MultipartError { fault: .BadDisposition, at } }
+            filename = .Some(p.1.clone())
+        }
+    }
+    let .Some(name) = field else { fail MultipartError { fault: .BadDisposition, at } }
+    (name, filename)
+}
+
+/// The lowercase `type/subtype` of a part's `Content-Type` value, or `""` when it is empty.
+priv fn media_type_of(value: str, at: u64) -> str fails { MultipartError } {
+    let semi: u64 = value.find(";") ?? value.len()
+    let media: str = std.text.lower(value[0..semi].trim())
+    if media.is_empty() { return "" }
+    let .Some(slash) = find_text(media, "/") else { fail MultipartError { fault: .BadHeader, at } }
+    if slash == 0 || slash + 1 >= media.len() { fail MultipartError { fault: .BadHeader, at } }
+    for k in 0..media.len() {
+        if k != slash && !is_token_byte(media.byte(k)) { fail MultipartError { fault: .BadHeader, at } }
+    }
+    media
+}
+
+/// The `; name=value` parameters of a header value from byte `from` on, names lowercased and
+/// quoted-string values unescaped. Anything malformed fails with `fault`.
+priv fn header_params(text: str, from: u64, fault: MultipartFault, at: u64) -> Vec<(str, str)> fails { MultipartError } {
+    let out: Vec<(str, str)> = []
+    let n: u64 = text.len()
+    let i: u64 = skip_blanks(text, from)
+    while i < n {
+        if text.byte(i) != ';' { fail MultipartError { fault, at } }
+        i = skip_blanks(text, i + 1)
+        if i >= n { break }
+        if text.byte(i) == ';' { continue }
+        let name_start: u64 = i
+        while i < n && is_token_byte(text.byte(i)) { i += 1 }
+        if i == name_start { fail MultipartError { fault, at } }
+        let name: str = std.text.lower(text[name_start..i])
+        i = skip_blanks(text, i)
+        if i >= n || text.byte(i) != '=' { fail MultipartError { fault, at } }
+        i = skip_blanks(text, i + 1)
+        if i < n && text.byte(i) == '"' {
+            let value: std.bytes.Bytes = std.bytes.Bytes.new()
+            let closed: bool = false
+            i += 1
+            while i < n {
+                let c: u8 = text.byte(i)
+                if c == '"' {
+                    closed = true
+                    i += 1
+                    break
+                }
+                if c == '\\' && i + 1 < n {
+                    value.push_byte(text.byte(i + 1))
+                    i += 2
+                } else {
+                    value.push_byte(c)
+                    i += 1
+                }
+            }
+            if !closed { fail MultipartError { fault, at } }
+            let decoded: str = value.to_str() catch {
+                std.Malformed { .. } => fail MultipartError { fault: .BadEncoding, at },
+            }
+            out.push((name, decoded))
+        } else {
+            let value_start: u64 = i
+            while i < n && is_token_byte(text.byte(i)) { i += 1 }
+            if i == value_start { fail MultipartError { fault, at } }
+            out.push((name, text[value_start..i].clone()))
+        }
+        i = skip_blanks(text, i)
+    }
+    out
+}
+
+priv fn skip_blanks(text: str, from: u64) -> u64 {
+    let i: u64 = from
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t') { i += 1 }
+    i
+}
+
+/// An RFC 2045 `token` byte: printable ASCII except space and `()<>@,;:\"/[]?=`.
+priv fn is_token_byte(c: u8) -> bool {
+    if c <= 0x20 || c >= 0x7f { return false }
+    match c {
+        '(' | ')' | '<' | '>' | '@' | ',' | ';' | ':' | '\\' | '"' | '/' | '[' | ']' | '?' | '=' => false,
+        _ => true,
+    }
+}
+
+/// An RFC 2046 `bchars` byte: letters, digits, space and `'()+_,-./:=?`.
+priv fn is_bchar(c: u8) -> bool {
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { return true }
+    match c {
+        '\'' | '(' | ')' | '+' | '_' | ',' | '-' | '.' | '/' | ':' | '=' | '?' | ' ' => true,
+        _ => false,
+    }
+}

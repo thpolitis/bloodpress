@@ -1,0 +1,226 @@
+namespace bloodpress.admin
+
+priv const SAMPLE_BOUNDARY: str = "----bpFormBoundary7MA4YWxk"
+
+/// A browser-shaped body: a preamble, two fields (one Greek), a file and an epilogue.
+priv fn sample_body() -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("preamble to ignore\r\n")
+    b.push_str("------bpFormBoundary7MA4YWxk\r\n")
+    b.push_str("Content-Disposition: form-data; name=\"_csrf\"\r\n\r\n")
+    b.push_str("abc123\r\n")
+    b.push_str("------bpFormBoundary7MA4YWxk\r\n")
+    b.push_str("content-disposition: form-data; name=\"alt\"\r\n\r\n")
+    b.push_str("Ένας καφές\r\n")
+    b.push_str("------bpFormBoundary7MA4YWxk\r\n")
+    b.push_str("Content-Disposition: form-data; name=\"file\"; filename=\"Καφές \\\"1\\\".JPG\"\r\n")
+    b.push_str("Content-Type: Image/JPEG; charset=binary\r\n\r\n")
+    b.push_bytes([0xFFu8, 0xD8, 0xFF, 0x0D, 0x0A, 0x2D, 0x2D, 0x00])
+    b.push_str("\r\n------bpFormBoundary7MA4YWxk--\r\n")
+    b.push_str("epilogue\r\n")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn parse_text(body: str, boundary: str) -> Vec<MultipartPart> fails { MultipartError } {
+    let bytes: Vec<u8> = std.bytes.of_str(body)
+    parse_multipart(bytes, boundary, MultipartLimits {})?
+}
+
+priv fn fault_of_body(body: str, limits: MultipartLimits) -> MultipartFault {
+    let bytes: Vec<u8> = std.bytes.of_str(body)
+    try {
+        let _ = parse_multipart(bytes, "b", limits)?
+        MultipartFault.NotMultipart
+    } catch {
+        MultipartError { fault, .. } => fault,
+    }
+}
+
+priv fn boundary_fault(content_type: str) -> MultipartFault {
+    try {
+        let _ = multipart_boundary(content_type)?
+        MultipartFault.NotMultipart
+    } catch {
+        MultipartError { fault, .. } => fault,
+    }
+}
+
+test "a browser-shaped body parses into its fields and file" {
+    let parts: Vec<MultipartPart> = parse_multipart(sample_body(), SAMPLE_BOUNDARY, MultipartLimits {})?
+    assert parts.len() == 3
+    assert parts[0].name == "_csrf" && parts[0].filename == .None && parts[0].data == std.bytes.of_str("abc123")
+    assert multipart_text(parts, "alt") == "Ένας καφές"
+    assert multipart_text(parts, "_csrf") == "abc123"
+    assert multipart_text(parts, "missing") == ""
+    let .Some(at) = multipart_find(parts, "file") else { fail std.NotFound {} }
+    assert at == 2
+    assert parts[2].filename == .Some("Καφές \"1\".JPG")
+    assert parts[2].content_type == "image/jpeg"
+    let expected: Vec<u8> = [0xFFu8, 0xD8, 0xFF, 0x0D, 0x0A, 0x2D, 0x2D, 0x00]
+    assert parts[2].data == expected
+    // a file part is never read as a text field
+    assert multipart_text(parts, "file") == ""
+}
+
+test "boundaries come from the content type, quoted or not" {
+    assert multipart_boundary("multipart/form-data; boundary=----WebKitFormBoundaryABC")? == "----WebKitFormBoundaryABC"
+    assert multipart_boundary("Multipart/Form-Data;BOUNDARY=\"a b'()+_,-./:=?\"")? == "a b'()+_,-./:=?"
+    assert multipart_boundary("multipart/form-data ; charset=utf-8; boundary=x ;")? == "x"
+    let seventy: str = "0123456789012345678901234567890123456789012345678901234567890123456789"
+    assert multipart_boundary("multipart/form-data; boundary=$seventy")? == seventy
+}
+
+test "bad content types and boundaries are typed errors" {
+    assert boundary_fault("") == .NotMultipart
+    assert boundary_fault("application/x-www-form-urlencoded") == .NotMultipart
+    assert boundary_fault("multipart/mixed; boundary=x") == .NotMultipart
+    assert boundary_fault("multipart/form-data") == .BadBoundary
+    assert boundary_fault("multipart/form-data; boundary=") == .BadBoundary
+    assert boundary_fault("multipart/form-data; boundary=\"\"") == .BadBoundary
+    assert boundary_fault("multipart/form-data; boundary=\"ends in space \"") == .BadBoundary
+    assert boundary_fault("multipart/form-data; boundary=\"tab\there\"") == .BadBoundary
+    assert boundary_fault("multipart/form-data; boundary=\"unterminated") == .BadBoundary
+    assert boundary_fault("multipart/form-data; boundary=a; boundary=b") == .BadBoundary
+    assert boundary_fault("multipart/form-data; boundary=a/b") == .BadBoundary
+    assert boundary_fault("multipart/form-data; boundary=\"καφές\"") == .BadBoundary
+    assert boundary_fault("multipart/form-data; =x") == .BadBoundary
+    assert boundary_fault("multipart/form-data boundary=x") == .NotMultipart
+    let seventy_one: str = "01234567890123456789012345678901234567890123456789012345678901234567890"
+    assert boundary_fault("multipart/form-data; boundary=$seventy_one") == .BadBoundary
+    assert !is_valid_boundary("")
+    assert is_valid_boundary("a")
+}
+
+test "a body without a preamble, empty parts and an empty form" {
+    let parts: Vec<MultipartPart> = parse_text("--b\r\nContent-Disposition: form-data; name=empty\r\n\r\n\r\n--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n--b--", "b")?
+    assert parts.len() == 2
+    assert parts[0].name == "empty" && parts[0].data.is_empty()
+    assert parts[1].filename == .Some("") && parts[1].data.is_empty()
+    assert parse_text("--b--\r\n", "b")?.is_empty()
+    assert parse_text("junk\r\n--b--", "b")?.is_empty()
+}
+
+test "transport padding after a boundary, CRLF inside content and lookalike boundaries" {
+    // `--bx` after a line break is a delimiter followed by junk, which RFC 2046 forbids in content
+    assert fault_of_body("--b\r\nContent-Disposition: form-data; name=a\r\n\r\nline1\r\n--bx\r\n--b--", MultipartLimits {}) == .BadDelimiter
+    let ok: Vec<MultipartPart> = parse_text("--b \t\r\nContent-Disposition: form-data; name=a\r\n\r\nline1\r\nline2\r\n-b\r\n--b  \r\nContent-Disposition: form-data; name=c\r\n\r\nz\r\n--b--", "b")?
+    assert ok.len() == 2
+    assert ok[0].data == std.bytes.of_str("line1\r\nline2\r\n-b")
+    assert ok[1].data == std.bytes.of_str("z")
+}
+
+test "content dispositions: escapes, filename*, case and unknown headers" {
+    let parts: Vec<MultipartPart> = parse_text("--b\r\nX-Other: whatever\r\nCONTENT-DISPOSITION: Form-Data ; NAME=\"a\\\\b\" ; filename*=UTF-8''x.jpg; filename=\"c:\\\\fake\\\\path.png\"\r\n\r\nv\r\n--b--", "b")?
+    assert parts.len() == 1
+    assert parts[0].name == "a\\b"
+    assert parts[0].filename == .Some("c:\\fake\\path.png")
+    let star_only: Vec<MultipartPart> = parse_text("--b\r\nContent-Disposition: form-data; name=f; filename*=UTF-8''evil.svg\r\n\r\nv\r\n--b--", "b")?
+    assert star_only[0].filename == .None
+}
+
+test "malformed parts are typed errors" {
+    let l: MultipartLimits = MultipartLimits {}
+    assert fault_of_body("", l) == .MissingDelimiter
+    assert fault_of_body("no boundary here", l) == .MissingDelimiter
+    assert fault_of_body("--b", l) == .Unterminated
+    assert fault_of_body("--bjunk\r\n", l) == .BadDelimiter
+    assert fault_of_body("--b\r\nContent-Disposition: form-data; name=a\r\n\r\nvalue", l) == .Unterminated
+    assert fault_of_body("--b\r\nContent-Disposition: form-data; name=a\r\n", l) == .Unterminated
+    assert fault_of_body("--b\r\n\r\nno headers\r\n--b--", l) == .BadDisposition
+    assert fault_of_body("--b\r\nContent-Type: text/plain\r\n\r\nx\r\n--b--", l) == .BadDisposition
+    assert fault_of_body("--b\r\nContent-Disposition: attachment; name=a\r\n\r\nx\r\n--b--", l) == .BadDisposition
+    assert fault_of_body("--b\r\nContent-Disposition: form-data\r\n\r\nx\r\n--b--", l) == .BadDisposition
+    assert fault_of_body("--b\r\nContent-Disposition: form-data; filename=a.jpg\r\n\r\nx\r\n--b--", l) == .BadDisposition
+    assert fault_of_body("--b\r\nContent-Disposition: form-data; name=a; name=b\r\n\r\nx\r\n--b--", l) == .BadDisposition
+    assert fault_of_body("--b\r\nContent-Disposition: form-data; name=a; filename=x; filename=y\r\n\r\nx\r\n--b--", l) == .BadDisposition
+    assert fault_of_body("--b\r\nContent-Disposition: form-data; name=\"a\r\n\r\nx\r\n--b--", l) == .BadDisposition
+    assert fault_of_body("--b\r\nContent-Disposition: form-data; name=a b\r\n\r\nx\r\n--b--", l) == .BadDisposition
+    assert fault_of_body("--b\r\nContent-Disposition: form-data; name=\r\n\r\nx\r\n--b--", l) == .BadDisposition
+    assert fault_of_body("--b\r\nContent-Disposition: form-data; name=a\r\nContent-Disposition: form-data; name=b\r\n\r\nx\r\n--b--", l) == .BadHeader
+    assert fault_of_body("--b\r\nContent-Disposition: form-data;\r\n name=a\r\n\r\nx\r\n--b--", l) == .BadHeader
+    assert fault_of_body("--b\r\nno colon\r\n\r\nx\r\n--b--", l) == .BadHeader
+    assert fault_of_body("--b\r\n: empty name\r\n\r\nx\r\n--b--", l) == .BadHeader
+    assert fault_of_body("--b\r\nBad Name: x\r\n\r\nx\r\n--b--", l) == .BadHeader
+    assert fault_of_body("--b\r\nContent-Disposition: form-data; name=a\u{0}\r\n\r\nx\r\n--b--", l) == .BadHeader
+    assert fault_of_body("--b\r\nContent-Disposition: form-data; name=a\nX: y\r\n\r\nx\r\n--b--", l) == .BadHeader
+    assert fault_of_body("--b\r\nContent-Disposition: form-data; name=a\r\nContent-Type: text\r\n\r\nx\r\n--b--", l) == .BadHeader
+    assert fault_of_body("--b\r\nContent-Disposition: form-data; name=a\r\nContent-Type: a/b\r\nContent-Type: a/b\r\n\r\nx\r\n--b--", l) == .BadHeader
+}
+
+test "headers that are not UTF-8 are refused" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("--b\r\nContent-Disposition: form-data; name=\"")
+    b.push_byte(0xC3)
+    b.push_str("\"\r\n\r\nx\r\n--b--")
+    let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+    let fault: MultipartFault = try {
+        let _ = parse_multipart(bytes, "b", MultipartLimits {})?
+        MultipartFault.NotMultipart
+    } catch {
+        MultipartError { fault, .. } => fault,
+    }
+    assert fault == .BadEncoding
+}
+
+test "every limit is enforced" {
+    let tiny_total: MultipartLimits = MultipartLimits { max_total_bytes: 10 }
+    assert fault_of_body("--b\r\nContent-Disposition: form-data; name=a\r\n\r\nx\r\n--b--", tiny_total) == .TooLarge
+    let one_part: MultipartLimits = MultipartLimits { max_parts: 1 }
+    let two: str = "--b\r\nContent-Disposition: form-data; name=a\r\n\r\nx\r\n--b\r\nContent-Disposition: form-data; name=c\r\n\r\ny\r\n--b--"
+    assert fault_of_body(two, one_part) == .TooManyParts
+    assert fault_of_body(two, MultipartLimits { max_parts: 2 }) == .NotMultipart
+    let small_head: MultipartLimits = MultipartLimits { max_header_bytes: 20 }
+    assert fault_of_body("--b\r\nContent-Disposition: form-data; name=a\r\n\r\nx\r\n--b--", small_head) == .HeaderTooLarge
+    let small_field: MultipartLimits = MultipartLimits { max_field_bytes: 3 }
+    assert fault_of_body("--b\r\nContent-Disposition: form-data; name=a\r\n\r\nabcd\r\n--b--", small_field) == .FieldTooLarge
+    assert fault_of_body("--b\r\nContent-Disposition: form-data; name=a\r\n\r\nabc\r\n--b--", small_field) == .NotMultipart
+    let small_file: MultipartLimits = MultipartLimits { max_file_bytes: 3 }
+    assert fault_of_body("--b\r\nContent-Disposition: form-data; name=a; filename=x\r\n\r\nabcd\r\n--b--", small_file) == .FileTooLarge
+    // the field cap does not apply to files and the other way round
+    assert fault_of_body("--b\r\nContent-Disposition: form-data; name=a; filename=x\r\n\r\nabcd\r\n--b--", small_field) == .NotMultipart
+}
+
+/// Parses `body`, reporting whether it was accepted; any refusal must be a typed error.
+priv fn accepts(move body: Vec<u8>) -> bool {
+    try {
+        let _ = parse_multipart(body, SAMPLE_BOUNDARY, MultipartLimits {})?
+        true
+    } catch {
+        MultipartError { .. } => false,
+    }
+}
+
+test "every truncation of a body either parses or fails with a typed error" {
+    let full: Vec<u8> = sample_body()
+    assert accepts(full.clone())
+    let failures: u64 = 0
+    for cut in 0..full.len() {
+        if !accepts(full.view_of()[0..cut].to_vec()) { failures += 1 }
+    }
+    assert failures > 0
+}
+
+/// One step of Knuth's 64-bit linear congruential generator.
+@overflow(wrap)
+priv fn multipart_lcg(x: u64) -> u64 {
+    x * 6364136223846793005 + 1442695040888963407
+}
+
+test "random corruptions never trap" (seed: u64) {
+    let full: Vec<u8> = sample_body()
+    let state: u64 = multipart_lcg(seed)
+    let noise: Vec<u8> = [0u8, '\r', '\n', '-', '"', '\\', ';', '=', ':', ' ', '\t', 'b', 0x80, 0xC3, 255]
+    for _ in 0..300 {
+        state = multipart_lcg(state)
+        let mutated: Vec<u8> = full.clone()
+        let edits: u64 = 1 + (state >> 60) % 4
+        for _e in 0..edits {
+            state = multipart_lcg(state)
+            let at: u64 = (state >> 33) % mutated.len()
+            let pick: u64 = (state >> 13) % noise.len()
+            mutated[at] = noise[pick]
+        }
+        let _ = accepts(move mutated)
+    }
+    assert true
+}
