@@ -288,6 +288,9 @@ test "static files and the admin never touch the cache" {
             assert asset.status == 404 && asset.header(CACHE_HEADER) is .None
             let upload = http.call(.Get, "/wp-content/uploads/2026/01/a.png")
             assert upload.header(CACHE_HEADER) is .None
+            let generated = http.call(.Get, "/media-out/2026/01/a-300x200.png")
+            assert generated.status == 404 && generated.header(CACHE_HEADER) is .None
+            assert bloodpress.core.PageCache.get("localhost/media-out/2026/01/a-300x200.png") is .None
             let admin = http.call(.Get, "${bloodpress.admin.PREFIX}/")
             assert admin.status == 303 && admin.header(CACHE_HEADER) is .None
             assert http.call(.Get, "${bloodpress.admin.PREFIX}/login").header(CACHE_HEADER) is .None

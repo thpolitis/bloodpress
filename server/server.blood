@@ -39,6 +39,9 @@ pub struct Defaults {
     /// Serve the uploads directory but refuse admin uploads into it, as `--uploads-read-only`
     /// does; the flag can turn it on but not off.
     pub uploads_read_only: bool = false
+    /// Directory of plugin-generated media; empty serves none unless `--media-dir` is given.
+    pub media_dir: str = ""
+    pub media_prefix: str = bloodpress.web.DEFAULT_MEDIA_PREFIX
     /// RSS `<language>` code.
     pub language: str = "en"
 }
@@ -56,6 +59,8 @@ pub struct ServeArgs {
     priv uploads: Option<str> = .None,
     @cli.Command(long: "uploads-read-only", help: "Serve --uploads but disable admin uploads into it")
     priv uploads_read_only: bool = false,
+    @cli.Command(long: "media-dir", value_name: "DIR", help: "Directory of plugin-generated media, served at the media prefix")
+    priv media_dir: Option<str> = .None,
     @cli.Command(long: "theme-dir", value_name: "DIR", help: "Directory of the theme's static assets")
     priv theme_dir: Option<str> = .None,
     @cli.Command(long: "site-url", value_name: "URL", help: "Absolute site URL used in feeds (default: http://HOST:PORT)")
@@ -160,11 +165,14 @@ pub fn serve(defaults: Defaults, opts: ServeArgs) -> u8 needs {
         theme_prefix: defaults.theme_prefix.clone(),
         uploads_dir: absolute_dir(opts.uploads.clone() ?? defaults.uploads_dir.clone()),
         uploads_prefix: defaults.uploads_prefix.clone(),
+        media_dir: absolute_dir(opts.media_dir.clone() ?? defaults.media_dir.clone()),
+        media_prefix: defaults.media_prefix.clone(),
         admin_prefix: bloodpress.admin.PREFIX,
         language: defaults.language.clone(),
     }
     warn_missing_dir(name, "--theme-dir", cfg.theme_dir)
     warn_missing_dir(name, "--uploads", cfg.uploads_dir)
+    if !cfg.media_dir.is_empty() { warn_missing_dir(name, "--media-dir", cfg.media_dir) }
     let admin = admin_config(cfg, opts.uploads_read_only || defaults.uploads_read_only)
     let max_body: u64 = request_body_limit(admin)
     let listen_url = "http://${opts.host}:${opts.port}"

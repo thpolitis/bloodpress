@@ -84,6 +84,7 @@ test "the filter rewrites the body and adds only the headers plugins may send" {
             assert posted.header("X-Filtered") == .Some("POST /counter? 200 text/plain; charset=utf-8 hit=false viewer=0 admin=false")
             let asset = http.call(.Get, "/theme/style.css")
             assert asset.status == 404 && asset.header("X-Filtered") is .None
+            assert http.call(.Get, "/media-out/a.png").header("X-Filtered") is .None
             let admin = http.call(.Get, "${bloodpress.admin.PREFIX}/login")
             assert admin.header("X-Filtered") is .None
         }

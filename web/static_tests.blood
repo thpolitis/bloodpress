@@ -154,3 +154,44 @@ test "oversized files get 413, unconfigured mounts and other methods are refused
         }
     }
 }
+
+test "generated media are served from the media mount with the upload rules" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-static")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let (theme, uploads) = seed_static(root)?
+        std.sys.Fs.make_dir_all("$root/media/2026/03")?
+        std.sys.Fs.write("$root/media/2026/03/photo-300x200.webp", std.bytes.of_str("RIFFwebp"))?
+        std.sys.Fs.write("$root/media/2026/03/notes.php", std.bytes.of_str("<?php"))?
+        std.sys.Fs.write("$root/media/.hidden.jpg", std.bytes.of_str("x"))?
+        std.sys.Fs.symlink("$root/uploads/2026/03/photo.JPG", "$root/media/linked.jpg")?
+        let cfg = Config { theme_dir: theme, uploads_dir: uploads, media_dir: "$root/media", max_static_bytes: 32 }
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, bloodpress.core.SearchEngine.Fts, Settings.Fixed(move cfg), std.Log.Null, Site } {
+            let img = http.call(.Get, "/media-out/2026/03/photo-300x200.webp")
+            assert img.status == 200
+            assert img.header("Content-Type") == .Some("image/webp")
+            assert img.header("Cache-Control") == .Some("public, max-age=2592000")
+            assert http.call(.Head, "/media-out/2026/03/photo-300x200.webp").status == 200
+            assert http.call(.Get, "/media-out/2026/03/notes.php").status == 404
+            assert http.call(.Get, "/media-out/2026/03/missing.webp").status == 404
+            assert http.call(.Get, "/media-out/.hidden.jpg").status == 400
+            assert http.call(.Get, "/media-out/../uploads/2026/03/photo.JPG").status != 200
+            assert http.call(.Get, "/media-out/2026/%2e%2e/%2e%2e/uploads/2026/03/photo.JPG").status == 400
+            assert http.call(.Get, "/media-out/linked.jpg").status != 200
+            assert http.call(.Post, "/media-out/2026/03/photo-300x200.webp").status == 405
+        }
+    }
+}
+
+test "the media mount is off without a media directory" {
+    assert match_mount("/media-out/a.jpg", Config {}) == .Some((Mount.Media, "a.jpg"))
+    assert match_mount("/media-out/a.jpg", Config { media_prefix: "" }) is .None
+    assert match_mount("/media-out/a.jpg", Config { media_prefix: "/media-out" }) is .None
+    assert match_mount("/gen/a.jpg", Config { media_prefix: "/gen/" }) == .Some((Mount.Media, "a.jpg"))
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, bloodpress.core.SearchEngine.Fts, Settings.Fixed(move Config {}), std.Log.Null, Site } {
+            assert http.call(.Get, "/media-out/2026/03/photo.jpg").status == 404
+        }
+    }
+}

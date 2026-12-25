@@ -177,3 +177,18 @@ test "the uploads directory is resolved to an absolute path" {
         assert std.path.is_abs(missing) && missing.ends_with("/not-there-yet/uploads")
     }
 }
+
+test "serve parses --media-dir and the defaults leave generated media off" {
+    let .Some(opts) = parse_serve(["serve", "--db", "site.sqlite", "--media-dir", "/srv/media"]) else {
+        assert false
+        return
+    }
+    assert opts.media_dir == .Some("/srv/media")
+    let .Some(plain) = parse_serve(["serve", "--db", "site.sqlite"]) else {
+        assert false
+        return
+    }
+    assert plain.media_dir is .None
+    assert Defaults {}.media_dir == ""
+    assert Defaults {}.media_prefix == "/media-out/"
+}
