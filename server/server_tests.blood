@@ -34,6 +34,8 @@ test "the server sends admin paths to the admin and everything else to the publi
         provide {
             bloodpress.core.Theme.Plain,
             bloodpress.core.Redirects.Base,
+            bloodpress.core.Routes.Base,
+            bloodpress.core.AdminPages.Base,
             bloodpress.web.Settings.Fixed(move bloodpress.web.Config { admin_prefix: bloodpress.admin.PREFIX }),
             std.Log.Null,
             Server,
@@ -78,4 +80,37 @@ test "the request body limit grows to fit uploads only when they are enabled" {
     let uploading = bloodpress.admin.Config { uploads_dir: "/srv/uploads" }
     assert request_body_limit(uploading) == bloodpress.admin.DEFAULT_MAX_UPLOAD_BYTES + bloodpress.admin.MULTIPART_OVERHEAD_BYTES
     assert request_body_limit(bloodpress.admin.Config { uploads_dir: "/srv/uploads", max_upload_bytes: 10 }) == DEFAULT_MAX_BODY_BYTES
+}
+
+/// A plugin that answers every request it is offered.
+priv layer CatchAllRoutes: bloodpress.core.Routes {
+    fn answer(req: bloodpress.core.PluginRequest) -> Option<bloodpress.core.PluginResponse> fails { sql.Error } {
+        .Some(bloodpress.core.PluginResponse { content_type: "text/plain; charset=utf-8", body: "plugin ${req.method} ${req.path}" })
+    }
+}
+
+test "plugin routes answer public requests of any method but never see admin paths" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let _ = bloodpress.core.migrate()?
+        provide {
+            bloodpress.core.Theme.Plain,
+            bloodpress.core.Redirects.Base,
+            CatchAllRoutes,
+            bloodpress.core.AdminPages.Base,
+            bloodpress.web.Settings.Fixed(move bloodpress.web.Config { admin_prefix: bloodpress.admin.PREFIX }),
+            std.Log.Null,
+            Server,
+        } {
+            assert app_body(http.call(.Get, "/")) == "plugin GET /"
+            assert app_body(http.call(.Post, "/contact", "", "a=b")) == "plugin POST /contact"
+            assert app_body(http.call(.Get, "/bp-adminx/")) == "plugin GET /bp-adminx/"
+            let admin = http.call(.Get, "${bloodpress.admin.PREFIX}/")
+            assert admin.status == 303
+            assert !app_body(admin).contains("plugin")
+            let screen = http.call(.Get, "${bloodpress.admin.PREFIX}/plugins/seo")
+            assert screen.status == 303
+            assert screen.header("Location") == .Some("${bloodpress.admin.PREFIX}/login?next=%2Fbp-admin%2Fplugins%2Fseo")
+            assert http.call(.Post, "${bloodpress.admin.PREFIX}/plugins/seo", "", "a=b").status == 403
+        }
+    }
 }

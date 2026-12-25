@@ -1,5 +1,5 @@
 /// `bloodpress serve --db PATH` with the default theme; see `bloodpress --help`. This `main` is
-/// the composition root: add plugin layers to the inner `provide` to enable them.
+/// the composition root, the equivalent of `wp-config.php` plus the list of active plugins.
 namespace bloodpress
 
 pub fn main() -> u8 {
@@ -9,10 +9,15 @@ pub fn main() -> u8 {
             .Done(code) => code,
             .Serve(opts) => try {
                 provide { sql.sqlite.Open(opts.db, readers: bloodpress.server.DB_READERS) } {
+                    // The hook defaults, the theme, and the active plugins: list each plugin's
+                    // forwarding layers here (e.g. `Seo.Head, Seo.Routes, Seo.Admin`); they stack
+                    // above the `.Base` layers in the order written.
                     provide {
                         bloodpress.core.HeadTags.Base,
                         bloodpress.core.ContentFilter.Base,
                         bloodpress.core.Redirects.Base,
+                        bloodpress.core.Routes.Base,
+                        bloodpress.core.AdminPages.Base,
                         bloodpress.theme.default.DefaultTheme,
                     } {
                         bloodpress.server.serve(defaults, opts)
