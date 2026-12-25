@@ -102,7 +102,6 @@ priv fn document(site: Site, ctx: bloodpress.core.PageContext, body_class: str, 
     let html: str = "<!doctype html>\n<html lang=\"${esc(site.lang)}\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
     let title = bloodpress.core.HeadTags.title(ctx, document_title(site, ctx))?
     html.push("<title>${esc(title)}</title>\n")
-    if !ctx.path.is_empty() { html.push("<link rel=\"canonical\" href=\"${esc(ctx.path)}\">\n") }
     html.push("<meta name=\"color-scheme\" content=\"light dark\">\n<meta name=\"generator\" content=\"bloodpress\">\n")
     html.push("<style>\n")
     html.push(STYLESHEET)

@@ -84,7 +84,7 @@ test "a single post renders title, byline, terms, image, content and neighbours"
         check_document(html)
         assert html.contains("<body class=\"view-single\">")
         assert html.contains("<title>Second wind – Field Notes</title>")
-        assert html.contains("<link rel=\"canonical\" href=\"/second-wind/\">")
+        assert !html.contains("rel=\"canonical\"")
         assert html.contains("<h1 class=\"entry-title\">Second wind</h1>")
         assert html.contains("<a href=\"/category/essays/\" rel=\"category tag\">Essays</a>")
         assert html.contains("By <a class=\"author\" href=\"/author/ada/\" rel=\"author\">Ada Lovelace</a>")
