@@ -154,7 +154,7 @@ pub fn serve(defaults: Defaults, opts: ServeArgs) -> u8 needs {
         site_url: opts.site_url.clone() ?? "http://${opts.host}:${opts.port}",
         theme_dir: opts.theme_dir.clone() ?? defaults.theme_dir.clone(),
         theme_prefix: defaults.theme_prefix.clone(),
-        uploads_dir: opts.uploads.clone() ?? defaults.uploads_dir.clone(),
+        uploads_dir: absolute_dir(opts.uploads.clone() ?? defaults.uploads_dir.clone()),
         uploads_prefix: defaults.uploads_prefix.clone(),
         admin_prefix: bloodpress.admin.PREFIX,
         language: defaults.language.clone(),
@@ -368,6 +368,15 @@ pub fn parse_ipv4(s: str) -> Option<u32> {
         addr = (addr << 8) | octet.to_u32()
     }
     .Some(addr)
+}
+
+/// `dir` resolved against the working directory, so paths below it (the files
+/// `ContentChange.MediaUploaded` reports) are absolute. Empty and absolute paths stay as they are,
+/// missing trailing folders are kept after the resolved part, and a `dir` that cannot be resolved
+/// at all is kept as given.
+priv fn absolute_dir(dir: str) -> str needs { std.sys.Fs } {
+    if dir.is_empty() || std.path.is_abs(dir) { return dir.clone() }
+    std.sys.Fs.resolve(dir) catch { std.sys.IoError { .. } => dir.clone() }
 }
 
 priv fn warn_missing_dir(name: str, flag: str, dir: str) needs { std.sys.Fs, std.sys.Stdio } {

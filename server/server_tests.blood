@@ -160,3 +160,14 @@ test "plugin routes answer public requests of any method but never see admin pat
         }
     }
 }
+
+test "the uploads directory is resolved to an absolute path" {
+    provide { std.sys.Host } {
+        assert absolute_dir("") == ""
+        assert absolute_dir("/srv/uploads") == "/srv/uploads"
+        let here: str = absolute_dir(".")
+        assert std.path.is_abs(here)
+        let missing: str = absolute_dir("not-there-yet/uploads")
+        assert std.path.is_abs(missing) && missing.ends_with("/not-there-yet/uploads")
+    }
+}
