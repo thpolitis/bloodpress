@@ -136,7 +136,7 @@ priv struct PostDraft {
 }
 
 /// The empty editor for a new post or page.
-pub fn post_new_form(auth: Auth, kind: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+pub fn post_new_form(auth: Auth, kind: str) -> http.Response needs { sql.Db, bloodpress.core.AdminPages } fails { sql.Error } {
     if !can_create(auth.user, kind) { return forbidden() }
     let draft: PostDraft = PostDraft {
         post: bloodpress.core.Post { kind: kind.clone(), author_id: auth.user.id },
@@ -150,7 +150,7 @@ pub fn post_new_form(auth: Auth, kind: str) -> http.Response needs { sql.Db } fa
 }
 
 /// The editor for an existing post or page.
-pub fn post_edit_form(auth: Auth, id: i64, notice: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+pub fn post_edit_form(auth: Auth, id: i64, notice: str) -> http.Response needs { sql.Db, bloodpress.core.AdminPages } fails { sql.Error } {
     let .Some(post) = bloodpress.core.post(id)? else { return not_found() }
     if !can_edit_post(auth.user, post) { return forbidden() }
     let category_ids: Vec<i64> = []
@@ -168,7 +168,9 @@ pub fn post_edit_form(auth: Auth, id: i64, notice: str) -> http.Response needs {
     post_editor(auth, draft, [], notice, 200)?
 }
 
-priv fn post_editor(auth: Auth, draft: PostDraft, errors: Vec<str>, notice: str, status: u16) -> http.Response needs { sql.Db } fails { sql.Error } {
+/// The editor form. Plugin fields from `AdminPages.editor_fields` sit in their own card below the
+/// excerpt, inside the form, so they are submitted with it.
+priv fn post_editor(auth: Auth, draft: PostDraft, errors: Vec<str>, notice: str, status: u16) -> http.Response needs { sql.Db, bloodpress.core.AdminPages } fails { sql.Error } {
     let p: bloodpress.core.Post = draft.post.clone()
     let is_new: bool = p.id == 0
     let title: str = if is_new { "Add ${kind_label(p.kind, false)}" } else { "Edit ${kind_label(p.kind, false)}" }
@@ -184,7 +186,14 @@ priv fn post_editor(auth: Auth, draft: PostDraft, errors: Vec<str>, notice: str,
     input_into(mut b, Field { label: "Slug (leave empty to derive it from the title)", name: "post_name", kind: "text", value: p.slug.clone() })
     textarea_into(mut b, Field { label: "Content (HTML)", name: "content", value: p.content.clone(), class: "content" })
     textarea_into(mut b, Field { label: "Excerpt", name: "excerpt", value: p.excerpt.clone(), class: "" })
-    b.raw(r#"</div></div><div><div class="card">"#)
+    b.raw("</div>")
+    let plugin_fields: str = bloodpress.core.AdminPages.editor_fields(p)?
+    if !plugin_fields.is_empty() {
+        b.raw(r#"<div class="card">"#)
+        b.raw(plugin_fields)
+        b.raw("</div>")
+    }
+    b.raw(r#"</div><div><div class="card">"#)
     let shown_status: str = if p.status == "future" { "publish" } else { p.status.clone() }
     select_into(mut b, "Status", "post_status", editable_statuses(), shown_status)
     input_into(mut b, Field { label: "Publish date (site time)", name: "post_date", kind: "datetime-local", value: draft.date_input.clone() })
@@ -230,8 +239,9 @@ pub fn site_zone() -> Zone needs { sql.Db } fails { sql.Error } {
     zone_from_options(bloodpress.core.option("timezone_string")? ?? "", bloodpress.core.option("gmt_offset")? ?? "")
 }
 
-/// Validates and stores the editor form; `id` 0 creates an entry of `new_kind`.
-pub fn post_save(auth: Auth, new_kind: str, id: i64, f: Fields) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+/// Validates and stores the editor form; `id` 0 creates an entry of `new_kind`. After a successful
+/// save every submitted field goes to `AdminPages.save_editor_fields`.
+pub fn post_save(auth: Auth, new_kind: str, id: i64, f: Fields) -> http.Response needs { sql.Db, bloodpress.core.AdminPages, std.sys.Clock } fails { sql.Error } {
     let base: bloodpress.core.Post = if id == 0 {
         if !can_create(auth.user, new_kind) { return forbidden() }
         bloodpress.core.Post { kind: new_kind.clone(), author_id: auth.user.id }
@@ -353,6 +363,7 @@ pub fn post_save(auth: Auth, new_kind: str, id: i64, f: Fields) -> http.Response
         bloodpress.core.delete_post_meta(saved_id, THUMBNAIL_META)?
     }
     bloodpress.core.recount_terms()?
+    bloodpress.core.AdminPages.save_editor_fields(saved_id, f.pairs)?
     redirect(admin_url("/edit/$saved_id?msg=${if id == 0 { "created" } else { "saved" }}"))
 }
 
