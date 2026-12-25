@@ -31,6 +31,12 @@ pub struct PluginResponse {
     pub body: str = ""
     /// Extra response headers. Names and values containing CR or LF are dropped by the server.
     pub headers: Vec<(str, str)> = []
+    /// When true, the server renders `body` inside the theme as `View.Plugin` titled `title`,
+    /// keeping `status` and the allowed headers; `content_type` is ignored and the page is sent
+    /// as HTML.
+    pub themed: bool = false
+    /// The page title of a themed answer (plain text, escaped by the theme).
+    pub title: str = ""
 }
 
 /// Lets plugins answer requests (sitemaps, form endpoints, feeds) before routing. A plugin layer

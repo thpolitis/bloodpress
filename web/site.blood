@@ -22,6 +22,7 @@ priv enum Answer {
 /// `400`, overlong ones `414`, unknown content `404` rendered by the theme, store failures `500`.
 /// After the static mounts every request, whatever its method, is offered to the
 /// `bloodpress.core.Routes` plugins; only when none answers does routing (GET and HEAD) run.
+/// A themed plugin answer is rendered by the theme, and a theme failure answers `500`.
 pub fn handle(req: http.Request) -> http.Response needs { sql.Db, bloodpress.core.Theme, bloodpress.core.Redirects, bloodpress.core.Routes, Settings, std.sys.Fs, std.Log } {
     let .Some(raw_path) = (try std.text.from_utf8_slice(req.path())).ok() else { return http.Response.status(400) }
     if raw_path.len() > MAX_PATH_BYTES { return http.Response.status(414) }
@@ -32,6 +33,7 @@ pub fn handle(req: http.Request) -> http.Response needs { sql.Db, bloodpress.cor
     try {
         let base_url = site_url(cfg)?
         if bloodpress.core.Routes.answer(plugin_request(req, raw_path, raw_query, base_url)?)? is .Some(answer) {
+            if answer.themed { return themed_plugin_response(answer, raw_path, base_url, cfg)? }
             return plugin_response(answer, cfg)
         }
         let method = req.method()

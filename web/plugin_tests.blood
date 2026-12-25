@@ -1,7 +1,7 @@
 namespace bloodpress.web
 
-/// A plugin owning `/hello.txt` (GET), `/form` (POST), `/headers`, `/bad-status` and `/hostile-type`,
-/// forwarding everything else to the outer `Routes`.
+/// A plugin owning `/hello.txt` (GET), `/form` (POST), `/headers`, `/bad-status`, `/hostile-type`,
+/// `/themed` and `/themed-bad-status`, forwarding everything else to the outer `Routes`.
 priv layer TestRoutes: bloodpress.core.Routes needs { bloodpress.core.Routes } {
     fn answer(req: bloodpress.core.PluginRequest) -> Option<bloodpress.core.PluginResponse> fails { sql.Error } {
         if req.path == "/hello.txt" && req.method == "GET" {
@@ -31,6 +31,11 @@ priv layer TestRoutes: bloodpress.core.Routes needs { bloodpress.core.Routes } {
         }
         if req.path == "/bad-status" { return .Some(bloodpress.core.PluginResponse { status: 99 }) }
         if req.path == "/hostile-type" { return .Some(bloodpress.core.PluginResponse { content_type: "text/html\r\nX-Evil: 1", body: "x" }) }
+        if req.path == "/themed" {
+            let headers: Vec<(str, str)> = [("Cache-Control", "no-store"), ("X-Injected", "a\r\nSet-Cookie: evil=1"), ("Content-Type", "text/evil"), ("Set-Cookie", "bp_session=stolen; Path=/")]
+            return .Some(bloodpress.core.PluginResponse { status: 422, content_type: "text/plain; charset=utf-8", themed: true, title: "Check <your> form", body: "<p class=\"errors\">Please fill in καφές.</p>", headers })
+        }
+        if req.path == "/themed-bad-status" { return .Some(bloodpress.core.PluginResponse { status: 600, themed: true, title: "x" }) }
         bloodpress.core.Routes.answer(req)?
     }
 }
@@ -38,6 +43,13 @@ priv layer TestRoutes: bloodpress.core.Routes needs { bloodpress.core.Routes } {
 /// A plugin that fails every request with a store error.
 priv layer FailingRoutes: bloodpress.core.Routes {
     fn answer(req: bloodpress.core.PluginRequest) -> Option<bloodpress.core.PluginResponse> fails { sql.Error } {
+        fail sql.Error.Usage
+    }
+}
+
+/// A theme that fails every render with a store error.
+priv layer FailingTheme: bloodpress.core.Theme {
+    fn render(view: bloodpress.core.View, ctx: bloodpress.core.PageContext) -> str fails { sql.Error } {
         fail sql.Error.Usage
     }
 }
@@ -159,6 +171,37 @@ test "rendered pages carry the site URL in their context" {
         }
         provide { ContextTheme, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move Config {}), std.Log.Null, Site } {
             assert body_text(http.call(.Get, "/category/news/morning-coffee/101/")) == "kind=PageKind.Single base=https://example.com"
+        }
+    }
+}
+
+test "themed plugin answers render inside the theme with the plugin's status and headers" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        seed_site(false)?
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, TestRoutes, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+            let r = http.call(.Post, "/themed", "", "a=b")
+            assert r.status == 422
+            assert r.header("Content-Type") == .Some("text/html; charset=utf-8")
+            assert r.header("Cache-Control") == .Some("no-store")
+            assert r.header("X-Injected") is .None
+            assert set_cookie_values(r).is_empty()
+            assert !r.headers.contains("evil")
+            let html = body_text(r)
+            assert html.starts_with("<!doctype html>")
+            assert html.contains("<title>Check &lt;your&gt; form</title>")
+            assert html.contains("<h1>Check &lt;your&gt; form</h1><p class=\"errors\">Please fill in καφές.</p>")
+            assert !html.contains("<your>")
+            assert http.call(.Get, "/themed-bad-status").status == 500
+            let raw = http.call(.Get, "/hello.txt")
+            assert raw.header("Content-Type") == .Some("text/plain; charset=utf-8")
+            assert !body_text(raw).contains("<!doctype html>")
+        }
+        provide { ContextTheme, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, TestRoutes, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+            assert body_text(http.call(.Get, "/themed")) == "kind=PageKind.Plugin base=http://127.0.0.1:8080"
+        }
+        provide { FailingTheme, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, TestRoutes, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+            assert http.call(.Get, "/themed").status == 500
+            assert http.call(.Get, "/hello.txt").status == 200
         }
     }
 }

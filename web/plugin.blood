@@ -1,6 +1,6 @@
 /// The bridge between HTTP and the `bloodpress.core.Routes` hook: every public request is offered
 /// to plugins as a plain `PluginRequest` before routing, and a plugin's `PluginResponse` is turned
-/// back into an HTTP answer with its headers sanitised.
+/// back into an HTTP answer with its headers sanitised, sent raw or rendered inside the theme.
 namespace bloodpress.web
 
 /// The largest request body handed to plugins (the server's own limit); longer bodies get `413`.
@@ -36,14 +36,33 @@ pub fn plugin_request(req: http.Request, raw_path: str, raw_query: str, base_url
     }
 }
 
-/// The HTTP answer for a plugin's `answer`. A status outside `200..=599` is the plugin's bug and
-/// answers `500`. Headers whose name is not a token or whose value holds CR, LF or another
+/// The HTTP answer for a plugin's raw `answer`. A status outside `200..=599` is the plugin's bug
+/// and answers `500`. Headers whose name is not a token or whose value holds CR, LF or another
 /// control byte are dropped, as are `DENIED_HEADERS` and cookies that could reach the admin.
 pub fn plugin_response(answer: bloodpress.core.PluginResponse, cfg: Config) -> http.Response {
-    if answer.status < 200 || answer.status > 599 { return http.Response.status(500) }
+    if !valid_plugin_status(answer.status) { return http.Response.status(500) }
     let content_type: str = if is_header_value(answer.content_type) && !answer.content_type.is_empty() { answer.content_type.clone() } else { FALLBACK_CONTENT_TYPE }
-    let out = http.Response.text(answer.status, answer.body.clone()).with_content_type(content_type)
-    for header in answer.headers {
+    with_plugin_headers(http.Response.text(answer.status, answer.body.clone()).with_content_type(content_type), answer.headers, cfg)
+}
+
+/// The HTTP answer for a plugin's themed `answer`: `body` rendered by the theme as
+/// `bloodpress.core.View.Plugin` titled `title`, at `path`, sent as HTML with the plugin's status
+/// and the headers `plugin_response` would keep. `content_type` is ignored.
+pub fn themed_plugin_response(answer: bloodpress.core.PluginResponse, path: str, base_url: str, cfg: Config) -> http.Response needs { bloodpress.core.Theme } fails { sql.Error } {
+    if !valid_plugin_status(answer.status) { return http.Response.status(500) }
+    let ctx = bloodpress.core.PageContext { kind: .Plugin, path: path.clone(), title: answer.title.clone(), base_url: base_url.clone() }
+    let html = bloodpress.core.Theme.render(.Plugin { title: answer.title.clone(), body_html: answer.body.clone() }, ctx)?
+    with_plugin_headers(http.Response.text(answer.status, move html).with_content_type(HTML), answer.headers, cfg)
+}
+
+/// Whether a plugin's status is one the server sends (`200..=599`).
+priv fn valid_plugin_status(status: u16) -> bool {
+    status >= 200 && status <= 599
+}
+
+/// `out` with every header of `headers` that `allowed_plugin_header` accepts.
+priv fn with_plugin_headers(move out: http.Response, headers: Vec<(str, str)>, cfg: Config) -> http.Response {
+    for header in headers {
         if allowed_plugin_header(header.0, header.1, cfg) { out = out.with_added_header(header.0, header.1) }
     }
     out

@@ -42,6 +42,13 @@ test "default plugin layers do nothing" {
     }
 }
 
+test "plugin responses are raw unless marked themed" {
+    let raw = PluginResponse { body: "ok" }
+    assert !raw.themed
+    assert raw.title == ""
+    assert raw.content_type == "text/html; charset=utf-8"
+}
+
 test "the plain theme prints a plugin page's body under its escaped title" {
     provide { Theme.Plain } {
         let view: View = .Plugin { title: "Sent <ok>", body_html: "<p>Thanks, καφές is on its way.</p>" }
