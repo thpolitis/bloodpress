@@ -29,6 +29,16 @@ priv layer TestAdminPages: bloodpress.core.AdminPages needs { bloodpress.core.Ad
             if req.subpath == "/split" { return .Some(bloodpress.core.AdminPage { redirect: "/bp-admin/\r\nSet-Cookie: a=b" }) }
             if req.subpath == "/teapot" { return .Some(bloodpress.core.AdminPage { status: 418, body_html: "<p>short and stout</p>" }) }
             if req.subpath == "/bad-status" { return .Some(bloodpress.core.AdminPage { status: 42 }) }
+            if req.subpath == "/export.csv" {
+                let headers: Vec<(str, str)> = [
+                    ("Content-Disposition", "attachment; filename=\"entries.csv\""),
+                    ("Set-Cookie", "bp_session=stolen; Path=/bp-admin"),
+                    ("Cache-Control", "public, max-age=600"),
+                    ("X-Injected", "a\r\nSet-Cookie: evil=1"),
+                ]
+                return .Some(bloodpress.core.AdminPage { content_type: "text/csv; charset=utf-8", body_raw: "name,email\nκαφές,a@example.com\n", body_html: "<p>ignored</p>", headers })
+            }
+            if req.subpath == "/hostile-type" { return .Some(bloodpress.core.AdminPage { content_type: "text/csv\r\nX-Evil: 1", body_raw: "x" }) }
         }
         if req.slug == "notes" {
             return .Some(bloodpress.core.AdminPage { body_html: "<p class=\"probe\">notes ${req.method} ${req.subpath} fields=${req.fields.len()}</p>" })
@@ -187,5 +197,32 @@ test "plugin redirects outside the admin are refused" {
             assert location_of(r) == ""
             assert find_text(body_of(r), "example.com") is .None
         }
+    }
+}
+
+test "raw plugin responses skip the layout and keep only safe headers" {
+    assert allowed_raw_header("content-disposition", "inline")
+    assert !allowed_raw_header("Content-Disposition", "attachment\r\nX: 1")
+    assert !allowed_raw_header("Set-Cookie", "a=b")
+    assert !allowed_raw_header("Location", "/bp-admin/")
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, TestAdminPages } {
+        set_test_time()
+        seed_site()?
+        let cookie: str = login_as("admin", "correct horse")?
+        let csv: http.Response = get("/bp-admin/plugins/seo/export.csv", cookie)?
+        assert csv.status == 200
+        assert body_of(csv) == "name,email\nκαφές,a@example.com\n"
+        assert csv.header("content-type") == .Some("text/csv; charset=utf-8")
+        assert csv.header("content-disposition") == .Some("attachment; filename=\"entries.csv\"")
+        assert csv.header("cache-control") == .Some("no-store")
+        assert csv.header("x-content-type-options") == .Some("nosniff")
+        assert set_cookies(csv).is_empty()
+        assert csv.header("x-injected") is .None
+        assert find_text(csv.headers, "evil") is .None
+        let hostile: http.Response = get("/bp-admin/plugins/seo/hostile-type", cookie)?
+        assert hostile.status == 500
+        assert hostile.header("x-evil") is .None
+        assert get("/bp-admin/plugins/seo/export.csv", "")?.status == 303
+        assert get("/bp-admin/plugins/seo/export.csv", login_as("eddie", "correct horse")?)?.status == 403
     }
 }

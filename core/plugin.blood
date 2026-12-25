@@ -88,6 +88,13 @@ pub struct AdminPage {
     pub title: str = ""
     pub body_html: str = ""
     pub redirect: str = ""
+    /// When non-empty, the admin sends `body_raw` as is with this content type (a CSV export, a
+    /// JSON document) instead of wrapping `body_html` in its layout.
+    pub content_type: str = ""
+    pub body_raw: str = ""
+    /// Extra headers for a raw response. Only `Content-Disposition` is sent; entries holding CR,
+    /// LF or another control byte are dropped.
+    pub headers: Vec<(str, str)> = []
 }
 
 /// Admin screens and post-editor fields contributed by plugins. Each op of a plugin layer adds

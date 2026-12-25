@@ -7,6 +7,9 @@ namespace bloodpress.admin
 /// The path segment plugin screens live under.
 pub const PLUGINS_SEGMENT: str = "plugins"
 
+/// The headers a raw plugin response may carry, lowercase.
+priv const RAW_PAGE_HEADERS: [str; 1] = ["content-disposition"]
+
 /// The longest plugin slug accepted.
 priv const MAX_PLUGIN_SLUG_BYTES: u64 = 64
 
@@ -90,7 +93,9 @@ pub fn csrf_input(auth: Auth) -> str {
 /// Answers a plugin screen for a signed-in request whose CSRF token (for `POST`) was already
 /// checked: `404` for a slug no plugin serves or a screen the plugin does not know, `403` without
 /// the entry's capability, `303` for an admin redirect, and the plugin's HTML in the admin layout
-/// otherwise. A redirect outside the admin or a status outside `200..=599` is refused with `500`.
+/// otherwise, or the plugin's `body_raw` as is when it set a `content_type`. A redirect outside the
+/// admin, a status outside `200..=599` or a content type that cannot go into a header is refused
+/// with `500`.
 pub fn plugin_screen(req: http.Request, auth: Auth, slug: str, subpath: str, fields: Fields) -> http.Response
     needs { bloodpress.core.AdminPages }
     fails { sql.Error }
@@ -123,8 +128,40 @@ pub fn plugin_screen(req: http.Request, auth: Auth, slug: str, subpath: str, fie
     if page.status < 200 || page.status > 599 {
         return message_page(500, "Server error", "A plugin screen answered with an invalid status.")
     }
+    if !page.content_type.is_empty() { return raw_page(page) }
     let title: str = if page.title.is_empty() { item.title.clone() } else { page.title.clone() }
     let b: http.HtmlBuf = page_start(auth, plugin_section(slug), title)
     b.raw(page.body_html)
     page_finish(move b, page.status)
+}
+
+/// A raw plugin response: `body_raw` with the plugin's content type, its allowed headers and the
+/// admin security headers (no caching, no sniffing, no scripts).
+priv fn raw_page(page: bloodpress.core.AdminPage) -> http.Response {
+    if !is_header_value(page.content_type) {
+        return message_page(500, "Server error", "A plugin screen answered with an invalid content type.")
+    }
+    let out: http.Response = http.Response.text(page.status, page.body_raw.clone()).with_content_type(page.content_type)
+    for header in page.headers {
+        if allowed_raw_header(header.0, header.1) { out = out.with_added_header(header.0, header.1) }
+    }
+    with_security_headers(move out)
+}
+
+/// Whether a raw plugin response may send `name: value`.
+pub fn allowed_raw_header(name: str, value: str) -> bool {
+    let lower: str = std.text.lower(name)
+    for allowed in RAW_PAGE_HEADERS {
+        if allowed == lower { return is_header_value(value) }
+    }
+    false
+}
+
+/// Whether `value` holds no CR, LF or other control byte (horizontal tab aside).
+priv fn is_header_value(value: str) -> bool {
+    for i in 0..value.len() {
+        let c: u8 = value.byte(i)
+        if (c < ' ' && c != '\t') || c == 0x7F { return false }
+    }
+    true
 }
