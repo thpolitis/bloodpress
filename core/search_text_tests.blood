@@ -1,0 +1,78 @@
+namespace bloodpress.core
+
+test "search text drops tags and Gutenberg block comments" {
+    assert search_text("<!-- wp:paragraph --><p>Good <strong>morning</strong></p><!-- /wp:paragraph -->") == "Good morning"
+    assert search_text("<p>One</p><p>Two</p>") == "One Two"
+    assert search_text("<a title=\"x > y\" href='z'>link</a> after") == "link after"
+    assert search_text("<img src=\"a.jpg\" alt=\"ignored\"/>caption") == "caption"
+    assert search_text("<!DOCTYPE html><?xml version=\"1.0\"?>body") == "body"
+}
+
+test "search text drops script and style bodies" {
+    assert search_text("<p>a</p><script>var x = \"<p>hidden</p>\";</script><STYLE>.c { color: red }</STYLE>b") == "a b"
+    assert search_text("<script type=\"text/javascript\">never closed") == ""
+    assert search_text("<scripts>kept</scripts>") == "kept"
+}
+
+test "search text keeps stray angle brackets and survives unterminated markup" {
+    assert search_text("a < b and c > d") == "a b and c d"
+    assert search_text("tail <") == "tail"
+    assert search_text("before <!-- never closed") == "before"
+    assert search_text("before <p class=\"never closed") == "before"
+    assert search_text("") == ""
+    assert search_text("  a \n\t b  ") == "a b"
+}
+
+test "search text decodes numeric and letter entities" {
+    assert search_text("caf&eacute; &amp; cr&Egrave;me") == "cafe crEme"
+    assert search_text("&#233;t&#xE9;") == "été"
+    assert search_text("it&#8217;s &nbsp; &hellip;") == "it s"
+    assert search_text("&kappa;&alpha;&phi;&epsilon;&sigmaf; &Alpha;&Theta;") == "καφες ΑΘ"
+    assert search_text("&Sigmaf;x") == "x"
+    assert search_text("stra&szlig;e &aelig;") == "strasse ae"
+}
+
+test "search text treats malformed entities as breaks" {
+    assert search_text("AT&T") == "AT T"
+    assert search_text("a&#0;b") == "a b"
+    assert search_text("a&#xD800;b") == "a b"
+    assert search_text("a&#99999999;b") == "a b"
+    assert search_text("a&#x;b") == "a b"
+    assert search_text("&averyveryverylongname;") == "averyveryverylongname"
+    assert search_text("&;&") == ""
+}
+
+test "search text folds Greek tonos and dialytika" {
+    assert search_text("Καφές στην Αθήνα") == "Καφες στην Αθηνα"
+    assert search_text("ΆΈΉΊΌΎΏ ΐΰ ϊϋ ΪΫ") == "ΑΕΗΙΟΥΩ ιυ ιυ ΙΥ"
+    let decomposed: str = "α"
+    std.text.push_scalar(mut decomposed, 0x301)
+    decomposed.push("κρη")
+    assert search_text(decomposed) == "ακρη"
+    assert search_text("café crème") == "café crème"
+}
+
+test "search text strips shortcode tags with attributes only" {
+    assert search_text("[caption id=\"attachment_1\" align=\"alignnone\"]<img src=\"x.jpg\"> Photo[/caption]") == "Photo"
+    assert search_text("[Video] News [2026]") == "Video News 2026"
+    assert search_text("[gallery ids=\"1,2\"\nbroken] x") == "gallery ids 1 2 broken x"
+    assert search_text("[/caption extra]") == "caption extra"
+}
+
+test "search text turns punctuation, symbols and emoji into breaks" {
+    let wave: str = "hi "
+    std.text.push_scalar(mut wave, 0x1F44B)
+    wave.push(" — there… «καφές»; e-mail")
+    assert search_text(wave) == "hi there καφες e mail"
+    assert search_text("½ © ™ ¶ ×") == ""
+    assert search_text("ºC µm ª") == "ºC µm ª"
+}
+
+test "word characters" {
+    assert is_word_char('a') && is_word_char('Z') && is_word_char('7')
+    assert !is_word_char('-') && !is_word_char('"') && !is_word_char('*')
+    assert is_word_char(0x3B1) && is_word_char(0xE9) && is_word_char(0x4E2D)
+    assert !is_word_char(0xA0) && !is_word_char(0x2019) && !is_word_char(0x387) && !is_word_char(0x3000)
+    assert is_combining_mark(0x301) && !is_combining_mark(0x3B1)
+    assert fold_greek(0x3AC) == 0x3B1 && fold_greek(0x3C2) == 0x3C2 && fold_greek('a') == 'a'
+}
