@@ -77,6 +77,7 @@ priv fn view_class(view: bloodpress.core.View) -> str {
         .Author { .. } => "view-author",
         .Search { .. } => "view-search",
         .NotFound => "view-not-found",
+        .Plugin { .. } => "view-plugin",
     }
 }
 
@@ -92,6 +93,7 @@ priv fn render_page(view: bloodpress.core.View, ctx: bloodpress.core.PageContext
         .Author { author, paged } => listing_body(site, author_head(author)?, paged, bloodpress.core.author_permalink(author), .None)?,
         .Search { query, paged } => listing_body(site, search_head(query, paged.total), paged, bloodpress.core.search_permalink(query), .Some(query.clone()))?,
         .NotFound => not_found_body(),
+        .Plugin { title, body_html } => plugin_body(title, body_html),
     }
     document(site, ctx, view_class(view), main)?
 }
@@ -173,6 +175,14 @@ priv fn page_body(site: Site, page: bloodpress.core.Post) -> str needs { sql.Db,
     html.push("<h1 class=\"entry-title\">${title_html(page)}</h1>\n</header>\n")
     html.push(featured_figure(site, page.id)?)
     html.push("<div class=\"entry-content narrow\">\n${content_html(page)?}\n</div>\n</article>\n")
+    html
+}
+
+/// A page a plugin answered: its title and its trusted HTML body, laid out like a static page.
+priv fn plugin_body(title: str, body_html: str) -> str {
+    let html: str = "<article class=\"entry entry-page entry-plugin\">\n"
+    if !title.trim().is_empty() { html.push("<header class=\"entry-header narrow\">\n<h1 class=\"entry-title\">${esc(title)}</h1>\n</header>\n") }
+    html.push("<div class=\"entry-content narrow\">\n$body_html\n</div>\n</article>\n")
     html
 }
 

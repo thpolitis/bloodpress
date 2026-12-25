@@ -26,6 +26,9 @@ pub enum View {
     Author { author: User, paged: Paged }
     Search { query: str, paged: Paged }
     NotFound
+    /// A page a plugin answered with `PluginResponse.themed`; `body_html` is trusted HTML from
+    /// the plugin, printed as is.
+    Plugin { title: str, body_html: str }
 }
 
 /// Renders a `View` into a complete HTML document.
@@ -41,6 +44,7 @@ pub layer Theme.Plain: Theme {
             .Page { page } => page.content.clone(),
             .Single { post } => post.content.clone(),
             .NotFound => "<p>Not found</p>",
+            .Plugin { body_html, .. } => body_html.clone(),
             _ => "",
         }
         let title = escape_html(ctx.title)

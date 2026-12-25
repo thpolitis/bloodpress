@@ -9,7 +9,9 @@ priv layer ProbeHead: bloodpress.core.HeadTags {
     }
 
     fn title(ctx: bloodpress.core.PageContext, fallback: str) -> str fails { sql.Error } {
-        if ctx.kind == .NotFound { "Probe title" } else { fallback.clone() }
+        if ctx.kind == .NotFound { return "Probe title" }
+        if ctx.kind == .Plugin { return "Plugin: $fallback" }
+        fallback.clone()
     }
 }
 
@@ -253,6 +255,22 @@ test "the not-found page explains and offers search" {
     }
 }
 
+test "a plugin page renders inside the layout like a page" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, bloodpress.core.HeadTags.Base, bloodpress.core.ContentFilter.Base, DefaultTheme } {
+        seed_site()?
+        let view: bloodpress.core.View = .Plugin { title: "Message <sent>", body_html: "<p class=\"notice\">Thank you.</p>" }
+        let html = bloodpress.core.Theme.render(view, context(.Plugin, "/forms/contact/sent", "Message <sent>"))?
+        check_document(html)
+        assert html.contains("<body class=\"view-plugin\">")
+        assert html.contains("<title>Message &lt;sent&gt; – Field Notes</title>")
+        assert html.contains("<article class=\"entry entry-page entry-plugin\">\n<header class=\"entry-header narrow\">\n<h1 class=\"entry-title\">Message &lt;sent&gt;</h1>")
+        assert html.contains("<div class=\"entry-content narrow\">\n<p class=\"notice\">Thank you.</p>\n</div>")
+        let untitled = bloodpress.core.Theme.render(.Plugin { title: " ", body_html: "<p>x</p>" }, context(.Plugin, "/forms/x", ""))?
+        assert !untitled.contains("<h1")
+        assert untitled.contains("<title>Field Notes</title>")
+    }
+}
+
 test "titles and names from the database are escaped" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory, bloodpress.core.HeadTags.Base, bloodpress.core.ContentFilter.Base, DefaultTheme } {
         seed_site()?
@@ -299,5 +317,7 @@ test "the HeadTags title hook decides the document title" {
         seed_site()?
         let missing = bloodpress.core.Theme.render(.NotFound, context(.NotFound, "/missing/", "Page not found"))?
         assert missing.contains("<title>Probe title</title>")
+        let plugin = bloodpress.core.Theme.render(.Plugin { title: "Sent", body_html: "" }, context(.Plugin, "/forms/x/sent", "Sent"))?
+        assert plugin.contains("<title>Plugin: Sent – Field Notes</title>")
     }
 }

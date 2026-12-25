@@ -18,6 +18,8 @@ pub enum PageKind {
     Author
     Search
     NotFound
+    /// A page a plugin answered through `Routes` with `PluginResponse.themed`.
+    Plugin
 }
 
 /// What hooks know about the page being rendered. `post_id`, `term_id` and `author_id` are 0
