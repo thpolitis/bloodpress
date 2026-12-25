@@ -472,15 +472,23 @@ pub fn post_restore(auth: Auth, id: i64) -> http.Response needs { sql.Db, bloodp
     redirect(admin_url("/edit/$id?msg=restored"))
 }
 
-/// Deletes a trashed entry with its meta and term links.
+/// Deletes a trashed entry with its meta and term links. Attachments have no trash, as in
+/// WordPress: `can_delete_attachment` users delete them directly from the media library. The
+/// files stay on disk.
 pub fn post_delete(auth: Auth, id: i64) -> http.Response needs { sql.Db, bloodpress.core.ContentEvents, std.Log } fails { sql.Error } {
     let .Some(post) = bloodpress.core.post(id)? else { return not_found() }
-    if !can_edit_post(auth.user, post) { return forbidden() }
-    if post.status != "trash" {
-        return message_page(409, "Not in the trash", "Move the entry to the trash before deleting it permanently.")
+    let is_attachment: bool = post.kind == "attachment"
+    if is_attachment {
+        if !can_delete_attachment(auth.user, post) { return forbidden() }
+    } else {
+        if !can_edit_post(auth.user, post) { return forbidden() }
+        if post.status != "trash" {
+            return message_page(409, "Not in the trash", "Move the entry to the trash before deleting it permanently.")
+        }
     }
     bloodpress.core.delete_post(id)?
     bloodpress.core.recount_terms()?
     announce(.PostDeleted { id, post_type: post.kind.clone() })
+    if is_attachment { return redirect(admin_url("/media?msg=deleted")) }
     redirect("${list_path(post.kind)}?post_status=trash&msg=deleted")
 }

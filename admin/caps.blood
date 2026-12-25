@@ -63,6 +63,15 @@ pub fn can_edit_post(user: bloodpress.core.User, post: bloodpress.core.Post) -> 
     can(role, .EditPosts) && post.author_id == user.id
 }
 
+/// Whether `user` may delete attachment `post` permanently: editors and up any attachment,
+/// authors the ones they uploaded.
+pub fn can_delete_attachment(user: bloodpress.core.User, post: bloodpress.core.Post) -> bool {
+    if post.kind != "attachment" { return false }
+    let role: Role = role_of(user)
+    if can(role, .EditOthersPosts) { return true }
+    can(role, .UploadFiles) && post.author_id == user.id
+}
+
 /// Whether `user` may create entries of `kind`.
 pub fn can_create(user: bloodpress.core.User, kind: str) -> bool {
     let role: Role = role_of(user)

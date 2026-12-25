@@ -1,5 +1,6 @@
-/// The media library: attachments with thumbnails from the uploads directory, and the upload
-/// form (see `upload.blood`) for users who may upload.
+/// The media library: attachments with thumbnails from the uploads directory, the upload form
+/// (see `upload.blood`) for users who may upload, and a delete button on the attachments the user
+/// may delete.
 namespace bloodpress.admin
 
 /// The `?msg=` code the upload handler redirects back with.
@@ -53,7 +54,12 @@ pub fn media_page(cfg: Config, auth: Auth, q: Fields, notice: str, errors: Vec<s
             b.text(if item.title.is_empty() { file.clone() } else { item.title.clone() })
             b.raw(r#"<br><span class="muted">"#)
             b.text(item.mime_type)
-            b.raw("</span></figure>")
+            b.raw("</span>")
+            if can_delete_attachment(auth.user, item) {
+                b.raw("<br>")
+                action_button_into(mut b, admin_url("/edit/${item.id}/delete"), auth, "Delete permanently", "danger")
+            }
+            b.raw("</figure>")
         }
         b.raw("</div>")
     }

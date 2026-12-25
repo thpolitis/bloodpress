@@ -1,0 +1,53 @@
+namespace bloodpress.admin
+
+/// Attachment `id` uploaded by `author_id`.
+priv fn seed_upload(id: i64, author_id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = bloodpress.core.save_post(bloodpress.core.Post { id, kind: "attachment", status: "inherit", slug: "file-$id", title: "File $id", author_id, mime_type: "image/png" })?
+    bloodpress.core.set_post_meta(id, ATTACHED_FILE_META, "2026/05/file-$id.png")?
+}
+
+test "editors delete any attachment and authors their own, straight from the library" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null } {
+        set_test_time()
+        seed_site()?
+        let author_id: i64 = (bloodpress.core.user_by_login("autumn")? ?? fail std.NotFound {}).id
+        let admin_id: i64 = (bloodpress.core.user_by_login("admin")? ?? fail std.NotFound {}).id
+        seed_upload(901, author_id)?
+        seed_upload(902, admin_id)?
+        seed_upload(903, admin_id)?
+
+        let author: str = login_as("autumn", "correct horse")?
+        let library: str = body_of(get("/bp-admin/media", author)?)
+        assert find_text(library, "/bp-admin/edit/901/delete") is .Some(_)
+        assert find_text(library, "/bp-admin/edit/902/delete") is .None
+        let author_token: str = input_value(library, CSRF_FIELD)
+        assert post("/bp-admin/edit/902/delete", author, "_csrf=$author_token")?.status == 403
+        assert post("/bp-admin/edit/901/delete", author, "")?.status == 403
+        assert bloodpress.core.post(901)? is .Some(_)
+        let own: http.Response = post("/bp-admin/edit/901/delete", author, "_csrf=$author_token")?
+        assert own.status == 303 && location_of(own) == "/bp-admin/media?msg=deleted"
+        assert bloodpress.core.post(901)? is .None
+        assert bloodpress.core.post_meta(901, ATTACHED_FILE_META)? is .None
+        assert find_text(body_of(get("/bp-admin/media?msg=deleted", author)?), "Deleted permanently.") is .Some(_)
+
+        let editor: str = login_as("eddie", "correct horse")?
+        let editor_token: str = csrf_for("/bp-admin/media", editor)?
+        assert post("/bp-admin/edit/902/delete", editor, "_csrf=$editor_token")?.status == 303
+        assert bloodpress.core.post(902)? is .None
+        assert post("/bp-admin/edit/902/delete", editor, "_csrf=$editor_token")?.status == 404
+        assert post("/bp-admin/edit/903/trash", editor, "_csrf=$editor_token")?.status == 403
+        assert get("/bp-admin/edit/903", editor)?.status == 403
+        assert bloodpress.core.post(903)? is .Some(_)
+    }
+}
+
+test "attachment deletion is only for attachments" {
+    let admin = bloodpress.core.User { login: "a", role: "administrator", id: 1 }
+    let author = bloodpress.core.User { login: "b", role: "author", id: 2 }
+    let subscriber = bloodpress.core.User { login: "c", role: "subscriber", id: 3 }
+    assert can_delete_attachment(admin, bloodpress.core.Post { kind: "attachment", author_id: 9 })
+    assert !can_delete_attachment(admin, bloodpress.core.Post { kind: "post", author_id: 1 })
+    assert can_delete_attachment(author, bloodpress.core.Post { kind: "attachment", author_id: 2 })
+    assert !can_delete_attachment(author, bloodpress.core.Post { kind: "attachment", author_id: 9 })
+    assert !can_delete_attachment(subscriber, bloodpress.core.Post { kind: "attachment", author_id: 3 })
+}
