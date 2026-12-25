@@ -1,0 +1,56 @@
+/// The search engine behind the public site's search pages (`?s=` and `/search/<query>/`). The
+/// router asks `SearchEngine` for one page of post IDs, loads those posts in the order given and
+/// paginates by the reported total. The default `SearchEngine.Fts` is the core engine over the
+/// `post_search` index; a plugin layer can replace it, rerank its results or add filters read from
+/// `SearchRequest.params`, falling back to `fts_search` for anything it does not handle.
+namespace bloodpress.core
+
+/// One page of a public search.
+@derive(Eq, Show)
+pub struct SearchRequest {
+    /// The search text, trimmed and at most `bloodpress.web.MAX_SEARCH_BYTES` long. Empty asks
+    /// for every published post, newest first, as WordPress does for `?s=`.
+    pub query: str
+    /// The page asked for, from 1.
+    pub page: i64 = 1
+    /// Posts per page (the `posts_per_page` option, `1..=100`).
+    pub per_page: i64 = 10
+    /// The request's other query-string fields, decoded and in order, for filters a plugin defines
+    /// (`?s=coffee&lang=el`). `s` and `paged` are left out.
+    pub params: Vec<(str, str)> = []
+}
+
+/// What a search found.
+@derive(Eq, Show)
+pub struct SearchHits {
+    /// How many posts match in all, for pagination.
+    pub total: i64 = 0
+    /// The posts of the requested page, in display order. The router shows only published posts
+    /// and pages among them.
+    pub post_ids: Vec<i64> = []
+}
+
+/// Answers public searches. A plugin layer answers what it handles and forwards the rest to the
+/// outer `SearchEngine`, or calls `fts_search` to combine with the core engine.
+pub service SearchEngine default SearchEngine.Fts {
+    fn search(req: SearchRequest) -> SearchHits fails { sql.Error };
+}
+
+/// The core engine: `fts_search`.
+pub layer SearchEngine.Fts: SearchEngine needs { sql.Db } {
+    fn search(req: SearchRequest) -> SearchHits fails { sql.Error } { fts_search(req)? }
+}
+
+/// Published posts matching `req.query` through the `post_search` index (`search_match`), ranked
+/// as `posts` ranks a search: all words in the title first, then all words in the excerpt, then
+/// the rest, newest first within each group. A query without words falls back to `LIKE` over title
+/// and content; an empty one lists every published post, newest first. `params` are ignored. A page
+/// past the last one, or a `page` or `per_page` below 1, has the total but no IDs.
+pub fn fts_search(req: SearchRequest) -> SearchHits needs { sql.Db } fails { sql.Error } {
+    let text: str = req.query.trim()
+    let q: PostQuery = PostQuery { search: if text.is_empty() { .None } else { .Some(text) } }
+    let total: i64 = count_posts(q)?
+    if req.page < 1 || req.per_page < 1 || req.page - 1 > total / req.per_page { return SearchHits { total } }
+    let ids: Vec<i64> = post_ids(PostQuery { limit: req.per_page, offset: (req.page - 1) * req.per_page, ..q })?
+    SearchHits { total, post_ids: ids }
+}

@@ -7,8 +7,9 @@ const TERM_COLS: str = "id, taxonomy, slug, name, description, parent_id, count"
 const USER_COLS: str = "id, login, email, display_name, slug, password_hash, role, registered_at"
 const MENU_COLS: str = "id, menu, parent_id, position, title, url, object_kind, object_id, target, classes"
 
-/// The row a `RETURNING id` write yields. Writes go through `returning_*`, never `scalar`: with
-/// read replicas enabled, `sql.sqlite` routes plain queries to read-only connections.
+/// A row holding only an ID: what a `RETURNING id` write yields, and the rows of `post_ids`.
+/// Writes go through `returning_*`, never `scalar`: with read replicas enabled, `sql.sqlite`
+/// routes plain queries to read-only connections.
 @derive(sql.Row, Copy)
 priv struct InsertedId {
     priv id: i64
@@ -39,6 +40,20 @@ pub fn posts(q: PostQuery) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
     sql"SELECT ${sql.frag(POST_COLS)} FROM $source $filter ORDER BY $order LIMIT $limit OFFSET $offset".query_as<Post>()?
 }
 
+/// The IDs of the entries `posts(q)` returns, in the same order, without loading the rows.
+pub fn post_ids(q: PostQuery) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let search = query_search_match(q)
+    let source = post_source(search)
+    let filter = post_filter(q, search)
+    let order = post_order(search)
+    let limit = q.limit
+    let offset = q.offset
+    let rows: Vec<InsertedId> = sql"SELECT id FROM $source $filter ORDER BY $order LIMIT $limit OFFSET $offset".query_as<InsertedId>()?
+    let out: Vec<i64> = Vec.with_capacity(rows.len())
+    for r in rows { out.push(r.id) }
+    out
+}
+
 pub fn count_posts(q: PostQuery) -> i64 needs { sql.Db } fails { sql.Error } {
     let search = query_search_match(q)
     let source = post_source(search)
@@ -62,6 +77,19 @@ pub fn adjacent_post(p: Post, older: bool) -> Option<Post> needs { sql.Db } fail
 pub fn posts_by_ids(ids: Vec<i64>) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
     if ids.is_empty() { return [] }
     sql"SELECT ${sql.frag(POST_COLS)} FROM posts WHERE id IN ${sql.list(ids)}".query_as<Post>()?
+}
+
+/// Entries with `ids`, in the order of `ids`. IDs with no entry are skipped; a repeated ID repeats
+/// its entry.
+pub fn posts_in_order(ids: Vec<i64>) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
+    let found: Vec<Post> = posts_by_ids(ids)?
+    let at: Map<i64, u64> = Map.new()
+    for i in 0..found.len() { at.insert(found[i].id, i) }
+    let out: Vec<Post> = Vec.with_capacity(ids.len())
+    for id in ids {
+        if at.lookup(id) is .Some(i) { out.push(found[i].clone()) }
+    }
+    out
 }
 
 priv fn query_search_match(q: PostQuery) -> Option<str> {

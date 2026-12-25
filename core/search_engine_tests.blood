@@ -1,0 +1,83 @@
+namespace bloodpress.core
+
+/// Posts whose search ranks differ: title hits, excerpt hits, body hits, a draft, a page, an
+/// attachment and a `LIKE`-only title, across several dates.
+priv fn seed_search_site() needs { sql.Db } fails { sql.Error } {
+    let _ = migrate()?
+    let entries: Vec<Post> = [
+        Post { id: 1, kind: "post", status: "publish", slug: "a", title: "Morning coffee", content: "beans", published_at: "2026-01-01 10:00:00" },
+        Post { id: 2, kind: "post", status: "publish", slug: "b", title: "Tea time", excerpt: "with coffee", content: "leaves", published_at: "2026-01-02 10:00:00" },
+        Post { id: 3, kind: "post", status: "publish", slug: "c", title: "Market day", content: "<p>coffee and καφές</p>", published_at: "2026-01-03 10:00:00" },
+        Post { id: 4, kind: "post", status: "publish", slug: "d", title: "Coffee review", content: "beans", published_at: "2026-01-04 10:00:00" },
+        Post { id: 5, kind: "post", status: "draft", slug: "e", title: "Coffee draft", published_at: "2026-01-05 10:00:00" },
+        Post { id: 6, kind: "page", status: "publish", slug: "f", title: "Coffee page", published_at: "2026-01-06 10:00:00" },
+        Post { id: 7, kind: "attachment", status: "inherit", slug: "g", title: "Coffee photo", published_at: "2026-01-07 10:00:00" },
+        Post { id: 8, kind: "post", status: "publish", slug: "h", title: "100% pure", published_at: "2026-01-08 10:00:00" },
+        Post { id: 9, kind: "post", status: "publish", slug: "i", title: "Καφές στην Αθήνα", published_at: "2026-01-09 10:00:00" },
+    ]
+    for p in entries { let _ = save_post(p)? }
+}
+
+/// What the router did before `SearchEngine`: `count_posts` and `posts` over a published-post
+/// query, as IDs.
+priv fn listing_ids(query: str, page: i64, per_page: i64) -> SearchHits needs { sql.Db } fails { sql.Error } {
+    let text: str = query.trim()
+    let q: PostQuery = PostQuery { search: if text.is_empty() { .None } else { .Some(text) } }
+    let total: i64 = count_posts(q)?
+    let ids: Vec<i64> = []
+    for p in posts(PostQuery { limit: per_page, offset: (page - 1) * per_page, ..q })? { ids.push(p.id) }
+    SearchHits { total, post_ids: ids }
+}
+
+test "fts_search finds what the listing query finds, in the same order" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        seed_search_site()?
+        for query in ["coffee", "  coffee  ", "COFFEE", "καφες", "καφές", "co", "c", "%", "100%", "morning coffee", "\"coffee\" OR tea", "", "   ", "nothing-matches"] {
+            for page in [1i64, 2, 3] {
+                for per_page in [1i64, 2, 10] {
+                    let expected: SearchHits = listing_ids(query, page, per_page)?
+                    let found: SearchHits = fts_search(SearchRequest { query: query.clone(), page, per_page })?
+                    assert found == expected
+                }
+            }
+        }
+        assert fts_search(SearchRequest { query: "coffee", per_page: 10 })?.post_ids == [4, 1, 2, 3]
+        assert fts_search(SearchRequest { query: "", per_page: 10 })? == SearchHits { total: 6, post_ids: [9, 8, 4, 3, 2, 1] }
+    }
+}
+
+test "fts_search answers out-of-range pages with the total and no IDs" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        seed_search_site()?
+        assert fts_search(SearchRequest { query: "coffee", page: 0, per_page: 2 })? == SearchHits { total: 4 }
+        assert fts_search(SearchRequest { query: "coffee", page: -3, per_page: 2 })? == SearchHits { total: 4 }
+        assert fts_search(SearchRequest { query: "coffee", page: 1, per_page: 0 })? == SearchHits { total: 4 }
+        assert fts_search(SearchRequest { query: "coffee", page: 3, per_page: 2 })? == SearchHits { total: 4 }
+        assert fts_search(SearchRequest { query: "coffee", page: std.i64.MAX, per_page: 100 })? == SearchHits { total: 4 }
+        assert fts_search(SearchRequest { query: "coffee", page: 2, per_page: 2 })?.post_ids == [2, 3]
+        assert fts_search(SearchRequest { query: "nothing-matches" })? == SearchHits {}
+    }
+}
+
+test "SearchEngine.Fts is fts_search and ignores params" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, SearchEngine.Fts } {
+        seed_search_site()?
+        let req: SearchRequest = SearchRequest { query: "coffee", page: 1, per_page: 3, params: [("lang", "el"), ("orderby", "title")] }
+        assert SearchEngine.search(req)? == fts_search(SearchRequest { query: "coffee", page: 1, per_page: 3 })?
+    }
+}
+
+test "post_ids lists the IDs posts returns and posts_in_order keeps the given order" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        seed_search_site()?
+        let q: PostQuery = PostQuery { kind: "post", status: ANY_STATUS, search: .Some("coffee"), limit: 50 }
+        let ids: Vec<i64> = []
+        for p in posts(q)? { ids.push(p.id) }
+        assert post_ids(q)? == ids
+        assert post_ids(PostQuery { limit: 2, offset: 1 })? == [8, 4]
+        let ordered: Vec<Post> = posts_in_order([3, 999, 1, 3, 6])?
+        assert ordered.len() == 4
+        assert ordered[0].id == 3 && ordered[1].id == 1 && ordered[2].id == 3 && ordered[3].id == 6
+        assert posts_in_order([])?.is_empty()
+    }
+}
