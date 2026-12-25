@@ -34,6 +34,14 @@ Open `http://127.0.0.1:8080/` for the site and `http://127.0.0.1:8080/bp-admin/`
 
 Admin uploads are written into the `--uploads` directory. When that directory belongs to another installation (for example a WordPress site still running against the same files), add `--uploads-read-only`: the public site keeps serving the files, while the admin shows uploads as disabled and refuses new ones. A site's `main` can make this the default with `Defaults { uploads_read_only: true }`. Media plugins write the sizes they generate to `--media-dir DIR`, served at `/media-out/`; leave it out when no plugin needs it. A site's `main` hands these to the plugins it composes as `serve` resolves them (flag, else `Defaults`, made absolute) with `opts.uploads_dir(defaults)`, `opts.media_dir(defaults)` and `opts.uploads_read_only(defaults)` on the `ServeArgs` that `start` returns.
 
+### Upgrading to 0.5.1
+
+A patch release with no API breaks:
+
+- Saving a post without touching its publish date keeps the stored `post_date` and `post_date_gmt` exactly, seconds included, even for imported posts whose GMT date equals the local one. A non-empty `timezone_string` (including `UTC` and `Etc/GMT±N`) now wins over a stale `gmt_offset`, as in WordPress.
+- The `bp_session` cookie covers the whole site (`Path=/`), so public pages see the signed-in viewer (`ResponseInfo.viewer_id`) and the page cache bypasses them. Login and logout also delete the old cookie at `/bp-admin`; other admin cookies stay there.
+- `ServeArgs.uploads_dir`, `ServeArgs.media_dir` and `ServeArgs.uploads_read_only` give a site's `main` the directories `serve` uses.
+
 ### Upgrading to 0.5
 
 Plugin editor fields can now refuse a save and keep what was typed. Both changes break plugins that implement `bloodpress.core.AdminPages`:
