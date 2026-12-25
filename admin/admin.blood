@@ -183,7 +183,7 @@ priv fn post_route(cfg: Config, req: http.Request, auth: Auth, route: Route, f: 
         .PostEdit { id } => post_save(auth, "", id, f)?,
         .PostTrash { id } => post_trash(auth, id)?,
         .PostRestore { id } => post_restore(auth, id)?,
-        .PostDelete { id } => post_delete(auth, id)?,
+        .PostDelete { id } => post_delete(cfg, auth, id)?,
         .TermList { taxonomy } => term_create(auth, taxonomy, f)?,
         .TermEdit { id } => term_update(auth, id, f)?,
         .TermDelete { id } => term_delete(auth, id)?,

@@ -474,8 +474,9 @@ pub fn post_restore(auth: Auth, id: i64) -> http.Response needs { sql.Db, bloodp
 
 /// Deletes a trashed entry with its meta and term links. Attachments have no trash, as in
 /// WordPress: `can_delete_attachment` users delete them directly from the media library. The
-/// files stay on disk.
-pub fn post_delete(auth: Auth, id: i64) -> http.Response needs { sql.Db, bloodpress.core.ContentEvents, std.Log } fails { sql.Error } {
+/// files stay on disk; `PostDeleted` lists them (`attachment_files` under `cfg`), read before the
+/// rows are deleted.
+pub fn post_delete(cfg: Config, auth: Auth, id: i64) -> http.Response needs { sql.Db, bloodpress.core.ContentEvents, std.Log } fails { sql.Error } {
     let .Some(post) = bloodpress.core.post(id)? else { return not_found() }
     let is_attachment: bool = post.kind == "attachment"
     if is_attachment {
@@ -486,9 +487,10 @@ pub fn post_delete(auth: Auth, id: i64) -> http.Response needs { sql.Db, bloodpr
             return message_page(409, "Not in the trash", "Move the entry to the trash before deleting it permanently.")
         }
     }
+    let files: Vec<str> = if is_attachment { attachment_files(cfg, id)? } else { [] }
     bloodpress.core.delete_post(id)?
     bloodpress.core.recount_terms()?
-    announce(.PostDeleted { id, post_type: post.kind.clone() })
+    announce(.PostDeleted { id, post_type: post.kind.clone(), files })
     if is_attachment { return redirect(admin_url("/media?msg=deleted")) }
     redirect("${list_path(post.kind)}?post_status=trash&msg=deleted")
 }

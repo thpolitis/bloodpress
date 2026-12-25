@@ -1,0 +1,82 @@
+namespace bloodpress.admin
+
+priv const FILES_META: str = "{\"width\":2400,\"height\":1600,\"file\":\"2026/05/cover.jpg\",\"sizes\":{\"thumbnail\":{\"file\":\"cover-150x150.jpg\",\"width\":150,\"height\":150},\"medium\":{\"file\":\"cover-300x200.jpg\",\"width\":300,\"height\":200},\"evil\":{\"file\":\"../../../etc/passwd\"},\"slash\":{\"file\":\"/etc/shadow\"},\"back\":{\"file\":\"..\\\\x.jpg\"},\"same\":{\"file\":\"cover-150x150.jpg\"},\"odd\":\"not an object\"},\"bp_sizes\":{\"large\":{\"file\":\"cover-1024x683.webp\",\"url\":\"/media-out/2026/05/cover%201024x683.webp\"},\"abs\":{\"file\":\"cover-640.webp\",\"url\":\"https://example.com/media-out/2026/05/cover-640.webp?v=2\"},\"up\":{\"file\":\"cover-800.jpg\",\"url\":\"/wp-content/uploads/2026/05/cover-800.jpg\"},\"cdn\":{\"file\":\"cover-900.jpg\",\"url\":\"https://cdn.example.com/cover-900.jpg\"},\"climb\":{\"file\":\"cover-1.webp\",\"url\":\"/media-out/../../etc/passwd\"},\"encoded\":{\"file\":\"cover-2.webp\",\"url\":\"/media-out/2026/%2e%2e/%2e%2e/%2e%2e/etc/passwd\"},\"slashed\":{\"file\":\"cover-3.webp\",\"url\":\"/media-out/2026/%2F..%2F..%2Fetc/passwd\"},\"empty\":{\"file\":\"cover-4.webp\",\"url\":\"/media-out//x.webp\"}}}"
+
+/// Attachment 900 with `file` and `metadata`, as an import or a plugin could have left it.
+priv fn seed_attachment(file: str, metadata: str) needs { sql.Db } fails { sql.Error } {
+    let _ = bloodpress.core.save_post(bloodpress.core.Post { id: 900, kind: "attachment", status: "inherit", slug: "cover", title: "Cover", mime_type: "image/jpeg" })?
+    bloodpress.core.set_post_meta(900, ATTACHED_FILE_META, file)?
+    bloodpress.core.set_post_meta(900, ATTACHMENT_METADATA_META, metadata)?
+}
+
+test "attachment files resolve sizes next to the original and bp_sizes by their URL" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = bloodpress.core.migrate()?
+        seed_attachment("2026/05/cover.jpg", FILES_META)?
+        let files = attachment_files(Config { uploads_dir: "/srv/up", media_dir: "/srv/media" }, 900)?
+        assert files == [
+            "/srv/up/2026/05/cover.jpg",
+            "/srv/up/2026/05/cover-150x150.jpg",
+            "/srv/up/2026/05/cover-300x200.jpg",
+            "/srv/media/2026/05/cover 1024x683.webp",
+            "/srv/media/2026/05/cover-640.webp",
+            "/srv/up/2026/05/cover-800.jpg",
+            "/srv/up/2026/05/cover-900.jpg",
+        ]
+    }
+}
+
+test "attachment files never leave the uploads and media directories" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = bloodpress.core.migrate()?
+        let cfg = Config { uploads_dir: "/srv/up/", media_dir: "/srv/media" }
+        for file in ["/etc/passwd", "../outside.jpg", "2026/../../outside.jpg", "2026//a.jpg", "a\\b.jpg", "./a.jpg", ""] {
+            seed_attachment(file, "{}")?
+            assert attachment_files(cfg, 900)?.is_empty()
+        }
+        seed_attachment("../../etc/passwd", "{\"sizes\":{\"s\":{\"file\":\"shadow\"}},\"bp_sizes\":{\"m\":{\"file\":\"x\",\"url\":\"/media-out/ok.webp\"}}}")?
+        assert attachment_files(cfg, 900)? == ["/srv/media/ok.webp"]
+        seed_attachment("a.jpg", "not json")?
+        assert attachment_files(cfg, 900)? == ["/srv/up/a.jpg"]
+        for file in attachment_files(Config { uploads_dir: "/srv/up", media_dir: "/srv/media" }, 900)? {
+            assert file.starts_with("/srv/up/") || file.starts_with("/srv/media/")
+        }
+    }
+}
+
+test "read-only uploads and a missing media directory list nothing there" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = bloodpress.core.migrate()?
+        seed_attachment("2026/05/cover.jpg", FILES_META)?
+        assert attachment_files(Config { uploads_dir: "", media_dir: "/srv/media" }, 900)? == ["/srv/media/2026/05/cover 1024x683.webp", "/srv/media/2026/05/cover-640.webp"]
+        assert attachment_files(Config { uploads_dir: "", media_dir: "" }, 900)?.is_empty()
+        let custom = attachment_files(Config { uploads_dir: "", media_dir: "/srv/gen", media_base: "/gen" }, 900)?
+        assert custom.is_empty()
+    }
+}
+
+test "deleting an attachment announces its files; other entries list none" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null, RecordedEvents } {
+        set_test_time()
+        seed_site()?
+        start_recording()?
+        seed_attachment("2026/05/cover.jpg", "{\"sizes\":{\"medium\":{\"file\":\"cover-300x200.jpg\"}},\"bp_sizes\":{\"large\":{\"file\":\"c.webp\",\"url\":\"/media-out/2026/05/c.webp\"},\"bad\":{\"file\":\"x\",\"url\":\"/media-out/../../../etc/passwd\"}}}")?
+        let cookie: str = login_as("admin", "correct horse")?
+        let token: str = csrf_for("/bp-admin/posts/new", cookie)?
+        let cfg: Config = Config { hash: TEST_HASH, uploads_dir: "/srv/up", media_dir: "/srv/media" }
+        let trash: http.Request = build_request("POST", "/bp-admin/edit/900/trash", cookie, "_csrf=$token")?
+        assert handle_with(cfg, trash).status == 403
+        assert take_events()?.is_empty()
+        let delete: http.Request = build_request("POST", "/bp-admin/edit/900/delete", cookie, "_csrf=$token")?
+        assert handle_with(cfg, delete).status == 303
+        assert take_events()? == ["PostDeleted 900 attachment /srv/up/2026/05/cover.jpg,/srv/up/2026/05/cover-300x200.jpg,/srv/media/2026/05/c.webp"]
+        assert bloodpress.core.post(900)? is .None
+        assert bloodpress.core.post_meta(900, ATTACHED_FILE_META)? is .None
+        let created: http.Response = post("/bp-admin/posts/new", cookie, "_csrf=$token&post_title=Plain&post_status=draft")?
+        let id: i64 = edited_id(location_of(created))
+        assert post("/bp-admin/edit/$id/trash", cookie, "_csrf=$token")?.status == 303
+        assert post("/bp-admin/edit/$id/delete", cookie, "_csrf=$token")?.status == 303
+        let events: Vec<str> = take_events()?
+        assert events[events.len() - 1] == "PostDeleted $id post"
+    }
+}

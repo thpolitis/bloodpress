@@ -32,6 +32,10 @@ pub struct Config {
     /// Directory uploads are written to, as `<uploads_dir>/YYYY/MM/<name>`. Empty disables
     /// uploading.
     pub uploads_dir: str = ""
+    /// Directory of plugin-generated media (`--media-dir`). Empty when there is none.
+    pub media_dir: str = ""
+    /// Public URL prefix of `media_dir`, without a trailing `/`.
+    pub media_base: str = "/media-out"
     /// Largest file accepted by an upload, in bytes. Keep it at or below what the public site
     /// serves (`bloodpress.web.Config.max_static_bytes`), or uploaded files cannot be served.
     pub max_upload_bytes: u64 = DEFAULT_MAX_UPLOAD_BYTES

@@ -10,8 +10,12 @@ pub enum ContentChange {
     /// A post, page or other entry was created or updated: its fields, status (restoring from the
     /// trash included), terms, meta and plugin editor fields.
     PostSaved { id: i64, post_type: str }
-    /// An entry was moved to the trash or deleted permanently.
-    PostDeleted { id: i64, post_type: str }
+    /// An entry was moved to the trash or deleted permanently. When an attachment is deleted
+    /// permanently, `files` lists the absolute paths of its original and of every size its
+    /// metadata names (`sizes` and `bp_sizes`), read before the rows went, and only those inside
+    /// the admin's writable uploads directory or the generated-media directory. It is empty
+    /// otherwise; the files themselves are left on disk for plugins to remove.
+    PostDeleted { id: i64, post_type: str, files: Vec<str> = [] }
     /// A category or tag was created, renamed, moved or deleted, or saving a post created tags.
     TermsChanged
     /// A file was uploaded and recorded as attachment `attachment_id`. `path` is the file on

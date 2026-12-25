@@ -317,17 +317,23 @@ pub layer Server(move admin: bloodpress.admin.Config): http.App needs {
 }
 
 /// The admin settings that follow the site's: media thumbnails use the configured uploads prefix,
-/// uploads go to the served uploads directory, and no upload may exceed what the site serves.
+/// uploads go to the served uploads directory, generated media are where the site serves them,
+/// and no upload may exceed what the site serves.
 /// With `uploads_read_only` the admin gets no uploads directory, so it refuses uploads while the
 /// public site still serves the files.
 pub fn admin_config(site: bloodpress.web.Config, uploads_read_only: bool) -> bloodpress.admin.Config {
-    let prefix: str = site.uploads_prefix.clone()
-    let base: str = if prefix.ends_with("/") { prefix[..prefix.len() - 1].clone() } else { prefix }
     bloodpress.admin.Config {
-        uploads_base: base,
+        uploads_base: trim_trailing_slash(site.uploads_prefix),
         uploads_dir: if uploads_read_only { "" } else { site.uploads_dir.clone() },
+        media_dir: site.media_dir.clone(),
+        media_base: trim_trailing_slash(site.media_prefix),
         max_upload_bytes: std.num.min(bloodpress.admin.DEFAULT_MAX_UPLOAD_BYTES, site.max_static_bytes),
     }
+}
+
+/// `prefix` without one trailing `/`.
+priv fn trim_trailing_slash(prefix: str) -> str {
+    if prefix.ends_with("/") { prefix[..prefix.len() - 1].clone() } else { prefix.clone() }
 }
 
 /// The largest request body to accept: `http`'s 1 MiB default, raised to fit the admin's largest

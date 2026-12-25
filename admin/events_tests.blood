@@ -62,7 +62,7 @@ priv layer NotesScreen: bloodpress.core.AdminPages needs { bloodpress.core.Admin
 priv fn event_line(change: bloodpress.core.ContentChange) -> str {
     match change {
         .PostSaved { id, post_type } => "PostSaved $id $post_type",
-        .PostDeleted { id, post_type } => "PostDeleted $id $post_type",
+        .PostDeleted { id, post_type, files } => if files.is_empty() { "PostDeleted $id $post_type" } else { "PostDeleted $id $post_type ${std.text.join(files, ",")}" },
         .TermsChanged => "TermsChanged",
         .MediaUploaded { attachment_id, path, url, mime } => "MediaUploaded $attachment_id $path $url $mime",
         .OptionsChanged => "OptionsChanged",

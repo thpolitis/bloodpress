@@ -192,3 +192,11 @@ test "serve parses --media-dir and the defaults leave generated media off" {
     assert Defaults {}.media_dir == ""
     assert Defaults {}.media_prefix == "/media-out/"
 }
+
+test "the admin knows where generated media live" {
+    let admin = admin_config(bloodpress.web.Config { media_dir: "/srv/media", media_prefix: "/gen/" }, true)
+    assert admin.media_dir == "/srv/media" && admin.media_base == "/gen"
+    assert admin.uploads_dir == ""
+    assert admin_config(bloodpress.web.Config {}, false).media_dir == ""
+    assert admin_config(bloodpress.web.Config {}, false).media_base == "/media-out"
+}

@@ -1,0 +1,113 @@
+/// The files behind an attachment, for `ContentChange.PostDeleted.files`: the original and every
+/// size its `_wp_attachment_metadata` names, resolved to absolute paths and kept only when they
+/// lie inside a directory the admin manages, so bad metadata cannot point a plugin elsewhere.
+namespace bloodpress.admin
+
+/// The absolute paths of attachment `id`'s original (`_wp_attached_file`) and of each entry of
+/// its metadata's `sizes` and `bp_sizes`, without duplicates. A `sizes` entry is its `file` next to
+/// the original. A `bp_sizes` entry whose `url` (a site path, or an `http(s)://` URL whose path is
+/// used) starts with `cfg.media_base/` or `cfg.uploads_base/` is the rest of that path, decoded,
+/// below `cfg.media_dir` or `cfg.uploads_dir`; any other `bp_sizes` entry is its `file` next to
+/// the original. Only paths of plain segments (no `.`, `..`, empty segment, backslash or control
+/// byte) inside a non-empty `cfg.uploads_dir` or `cfg.media_dir` are listed, so read-only uploads
+/// (no `uploads_dir`) list nothing there. Unreadable metadata lists the original alone.
+pub fn attachment_files(cfg: Config, id: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    let relative: str = (bloodpress.core.post_meta(id, ATTACHED_FILE_META)? ?? "").trim()
+    let dir: str = if last_slash(relative) is .Some(at) { relative[0..at + 1].clone() } else { "" }
+    push_inside(mut out, cfg.uploads_dir, relative)
+    let metadata: str = bloodpress.core.post_meta(id, ATTACHMENT_METADATA_META)? ?? ""
+    let sizes: Vec<(str, str)> = (try metadata_sizes(metadata, "sizes")).ok() ?? []
+    for size in sizes { push_inside(mut out, cfg.uploads_dir, "$dir${size.0}") }
+    let generated: Vec<(str, str)> = (try metadata_sizes(metadata, "bp_sizes")).ok() ?? []
+    for size in generated {
+        if url_file(cfg, size.1) is .Some((root, rest)) {
+            push_inside(mut out, root, rest)
+        } else {
+            push_inside(mut out, cfg.uploads_dir, "$dir${size.0}")
+        }
+    }
+    out
+}
+
+/// `(file, url)` of every object entry of the size map `key` in the metadata JSON `json`.
+priv fn metadata_sizes(json: str, key: str) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    let root = std.json.Cursor.new(json)
+    if root.kind()? != .Object { return out }
+    let .Some(map) = root.opt_field(key)? else { return out }
+    if map.kind()? != .Object { return out }
+    let fields = map
+    while fields.next_field()? is .Some(field) {
+        let value = field.value
+        if value.kind()? != .Object { continue }
+        out.push((value.str_or("file", "")?, value.str_or("url", "")?))
+    }
+    out
+}
+
+/// The directory and decoded relative path a `bp_sizes` `url` names under the media or uploads
+/// prefix, or `None`.
+priv fn url_file(cfg: Config, url: str) -> Option<(str, str)> {
+    let path: str = url_path(url)
+    if !cfg.media_base.is_empty() && path.starts_with("${cfg.media_base}/") { return decoded_rest(cfg.media_dir, path[cfg.media_base.len() + 1..]) }
+    if !cfg.uploads_base.is_empty() && path.starts_with("${cfg.uploads_base}/") { return decoded_rest(cfg.uploads_dir, path[cfg.uploads_base.len() + 1..]) }
+    .None
+}
+
+/// The path of `url`: itself for a site path, the part from the first `/` after the host for an
+/// `http(s)://` URL, `""` otherwise. A query or fragment is cut off.
+priv fn url_path(url: str) -> str {
+    let path: str = if url.starts_with("/") && !url.starts_with("//") {
+        url.clone()
+    } else if url.starts_with("http://") || url.starts_with("https://") {
+        let after: str = url[(find_text(url, "://") ?? 0) + 3..].clone()
+        if find_text(after, "/") is .Some(at) { after[at..].clone() } else { "" }
+    } else {
+        ""
+    }
+    let end: u64 = path.len()
+    if find_text(path, "?") is .Some(q) { end = q }
+    if find_text(path, "#") is .Some(h) && h < end { end = h }
+    path[0..end].clone()
+}
+
+priv fn decoded_rest(root: str, rest: str) -> Option<(str, str)> {
+    let decoded: str = ""
+    std.url.decode_segment(rest, mut decoded) catch { std.Malformed { .. } => return .None }
+    .Some((root.clone(), decoded))
+}
+
+/// Appends `root/relative` to `out` when `root` is set, `relative` is a path of plain segments and
+/// the joined path stays inside `root`.
+priv fn push_inside(mut out: Vec<str>, root: str, relative: str) {
+    if root.is_empty() || !is_plain_relative(relative) { return }
+    let base: str = std.path.normalize(root)
+    let path: str = std.path.normalize(std.path.join(base, relative))
+    let inside: str = if base.ends_with("/") { base.clone() } else { "$base/" }
+    if !path.starts_with(inside) || out.contains(path) { return }
+    out.push(path)
+}
+
+/// Whether `relative` is non-empty and every `/`-separated segment is a plain name: not empty,
+/// `.` or `..`, without backslashes or control bytes.
+priv fn is_plain_relative(relative: str) -> bool {
+    if relative.is_empty() { return false }
+    for i in 0..relative.len() {
+        let c: u8 = relative.byte(i)
+        if c < ' ' || c == 127 || c == '\\' { return false }
+    }
+    for segment in relative.split("/") {
+        if segment.is_empty() || segment == "." || segment == ".." { return false }
+    }
+    true
+}
+
+priv fn last_slash(text: str) -> Option<u64> {
+    let i: u64 = text.len()
+    while i > 0 {
+        i -= 1
+        if text.byte(i) == '/' { return .Some(i) }
+    }
+    .None
+}
