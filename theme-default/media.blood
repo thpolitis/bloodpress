@@ -32,13 +32,15 @@ pub struct AttachmentData {
     pub alt: str = ""
 }
 
-/// One entry of the metadata's `sizes` map.
+/// One entry of the metadata's `sizes` or `bp_sizes` map. `url` (from `bp_sizes`) is where a
+/// plugin serves a size it generated; empty for WordPress's own sizes.
 @derive(Eq, Show)
 priv struct ImageSize {
     name: str
     file: str
     width: i64
     height: i64
+    url: str = ""
 }
 
 /// The parts of `_wp_attachment_metadata` the theme uses.
@@ -70,7 +72,8 @@ pub fn attachment_image(attachment_id: i64, uploads_url: str) -> Option<Image> n
 }
 
 /// The image for attachment `data` served under `uploads_url`. Unsafe file paths give `.None`;
-/// unreadable metadata gives an image without `srcset` or dimensions.
+/// unreadable metadata gives an image without `srcset` or dimensions. A size with a usable `url`
+/// (`is_size_url`) is served from there; otherwise from its `file` next to the original.
 pub fn image_from_attachment(uploads_url: str, data: AttachmentData) -> Option<Image> {
     let relative = data.file.trim()
     if !is_safe_relative_path(relative) { return .None }
@@ -84,9 +87,15 @@ pub fn image_from_attachment(uploads_url: str, data: AttachmentData) -> Option<I
     let candidates: Vec<(str, i64)> = []
     if meta.width <= MAX_SRCSET_WIDTH { candidates.push((full_url, meta.width)) }
     for size in meta.sizes {
-        if !is_plain_file_name(size.file) || size.width <= 0 || size.height <= 0 || size.width > MAX_SRCSET_WIDTH { continue }
+        if size.width <= 0 || size.height <= 0 || size.width > MAX_SRCSET_WIDTH { continue }
         if !matches_ratio(meta.width, meta.height, size.width, size.height) { continue }
-        let url = "$base/${encode_path("$dir${size.file}")}"
+        let url: str = if is_size_url(size.url) {
+            size.url.clone()
+        } else if is_plain_file_name(size.file) {
+            "$base/${encode_path("$dir${size.file}")}"
+        } else {
+            continue
+        }
         if size.name == PREFERRED_SIZE {
             image.src = url.clone()
             image.width = size.width
@@ -131,6 +140,18 @@ priv fn is_safe_relative_path(path: str) -> bool {
     true
 }
 
+/// Whether a `bp_sizes` `url` can be printed as is: a site path (`/...`, not `//...`) or an
+/// `http(s)://` URL, without quotes, spaces, `<`, `>`, backslashes or control bytes.
+priv fn is_size_url(url: str) -> bool {
+    let site_path: bool = url.starts_with("/") && !url.starts_with("//")
+    if !site_path && !url.starts_with("http://") && !url.starts_with("https://") { return false }
+    for i in 0..url.len() {
+        let c: u8 = url.byte(i)
+        if c <= ' ' || c == 127 || c == '"' || c == '\'' || c == '<' || c == '>' || c == '\\' { return false }
+    }
+    true
+}
+
 /// A bare file name as the metadata lists size files: safe and without directories.
 priv fn is_plain_file_name(name: str) -> bool {
     is_safe_relative_path(name) && !name.contains("/")
@@ -149,24 +170,36 @@ priv fn json_int(c: std.json.Cursor, key: str) -> i64 {
     0
 }
 
+/// The dimensions and sizes of `_wp_attachment_metadata`. Sizes come from `sizes` (WordPress)
+/// and `bp_sizes` (written by plugins, for instance when uploads are read-only); a `bp_sizes`
+/// entry replaces the `sizes` entry of the same name.
 priv fn read_image_meta(json: str) -> ImageMeta fails { std.json.Bad } {
     let root = std.json.Cursor.new(json)
     if root.kind()? != .Object { return ImageMeta {} }
     let meta = ImageMeta { width: json_int(root, "width"), height: json_int(root, "height") }
-    let .Some(sizes) = root.opt_field("sizes")? else { return meta }
-    if sizes.kind()? != .Object { return meta }
-    let fields = sizes
+    read_sizes(root, "sizes", mut meta.sizes)?
+    read_sizes(root, "bp_sizes", mut meta.sizes)?
+    meta
+}
+
+/// Adds the entries of the size map `key` of `root` to `sizes`, replacing same-named ones.
+priv fn read_sizes(root: std.json.Cursor, key: str, mut sizes: Vec<ImageSize>) fails { std.json.Bad } {
+    let .Some(map) = root.opt_field(key)? else { return }
+    if map.kind()? != .Object { return }
+    let fields = map
     while fields.next_field()? is .Some(field) {
         let value = field.value
         if value.kind()? != .Object { continue }
-        meta.sizes.push(ImageSize {
+        let size: ImageSize = ImageSize {
             name: field.key_str()?,
             file: value.str_or("file", "")?,
             width: json_int(value, "width"),
             height: json_int(value, "height"),
-        })
+            url: value.str_or("url", "")?,
+        }
+        sizes.retain { s => s.name != size.name }
+        sizes.push(size)
     }
-    meta
 }
 
 /// An `<img>` element for `image`. `eager` marks the page's main image (no lazy loading, high

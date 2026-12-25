@@ -78,3 +78,34 @@ test "featured_image follows the thumbnail to an image attachment" {
         assert featured_image(14, "/media")? is .None
     }
 }
+
+test "bp_sizes join sizes and are served from their own URL" {
+    let meta = "{\"width\":2400,\"height\":1600,\"sizes\":{\"medium\":{\"file\":\"cover-300x200.jpg\",\"width\":300,\"height\":200}},\"bp_sizes\":{\"large\":{\"file\":\"cover-1024x683.webp\",\"width\":1024,\"height\":683,\"url\":\"/media-out/2026/05/cover-1024x683.webp\"},\"small\":{\"file\":\"cover-640x427.jpg\",\"width\":640,\"height\":427,\"url\":\"https://cdn.example.com/m/cover-640x427.jpg\"}}}"
+    let .Some(image) = image_from_attachment("/wp-content/uploads", AttachmentData { file: "2026/05/cover.jpg", metadata: meta, alt: "" }) else {
+        assert false
+        return
+    }
+    assert image.src == "/media-out/2026/05/cover-1024x683.webp"
+    assert image.width == 1024 && image.height == 683
+    assert image.srcset == "/wp-content/uploads/2026/05/cover-300x200.jpg 300w, https://cdn.example.com/m/cover-640x427.jpg 640w, /media-out/2026/05/cover-1024x683.webp 1024w"
+}
+
+test "a bp_sizes entry replaces the sizes entry of the same name, and bp_sizes alone work" {
+    let both = "{\"width\":1200,\"height\":800,\"sizes\":{\"medium\":{\"file\":\"a-300x200.jpg\",\"width\":300,\"height\":200}},\"bp_sizes\":{\"medium\":{\"file\":\"a-300x200.webp\",\"width\":300,\"height\":200,\"url\":\"/media-out/a-300x200.webp\"}}}"
+    let image = image_from_attachment("/up", AttachmentData { file: "a.jpg", metadata: both, alt: "" }) ?? Image { src: "" }
+    assert image.srcset == "/media-out/a-300x200.webp 300w, /up/a.jpg 1200w"
+    let only = "{\"width\":1200,\"height\":800,\"bp_sizes\":{\"medium\":{\"file\":\"a-300x200.jpg\",\"width\":300,\"height\":200}}}"
+    let plain = image_from_attachment("/up", AttachmentData { file: "2026/a.jpg", metadata: only, alt: "" }) ?? Image { src: "" }
+    assert plain.srcset == "/up/2026/a-300x200.jpg 300w, /up/2026/a.jpg 1200w"
+}
+
+test "unsafe bp_sizes URLs fall back to the file next to the original" {
+    for url in ["//evil.example/a.jpg", "javascript:alert(1)", "/m/a b.jpg", "/m/a\".jpg", "/m/a'.jpg", "/m/<a>.jpg", "ftp://example.com/a.jpg", "media-out/a.jpg", "/m/a\\b.jpg", "/m/a\tb.jpg"] {
+        let meta = "{\"width\":1200,\"height\":800,\"bp_sizes\":{\"medium\":{\"file\":\"a-300x200.jpg\",\"width\":300,\"height\":200,\"url\":${std.json.encode(url)}}}}"
+        let image = image_from_attachment("/up", AttachmentData { file: "a.jpg", metadata: meta, alt: "" }) ?? Image { src: "" }
+        assert image.srcset == "/up/a-300x200.jpg 300w, /up/a.jpg 1200w"
+    }
+    let no_file = "{\"width\":1200,\"height\":800,\"bp_sizes\":{\"medium\":{\"width\":300,\"height\":200,\"url\":\"//evil.example/a.jpg\"}}}"
+    let image = image_from_attachment("/up", AttachmentData { file: "a.jpg", metadata: no_file, alt: "" }) ?? Image { src: "" }
+    assert image.srcset == ""
+}
