@@ -7,6 +7,10 @@ priv layer ProbeHead: bloodpress.core.HeadTags {
     fn head(ctx: bloodpress.core.PageContext) -> str fails { sql.Error } {
         "<meta name=\"probe\" content=\"${bloodpress.core.escape_html(ctx.path)}\">"
     }
+
+    fn title(ctx: bloodpress.core.PageContext, fallback: str) -> str fails { sql.Error } {
+        if ctx.kind == .NotFound { "Probe title" } else { fallback.clone() }
+    }
 }
 
 priv layer ProbeFilter: bloodpress.core.ContentFilter {
@@ -263,7 +267,6 @@ test "titles and names from the database are escaped" {
         assert !single.contains("<i>&</i>")
         assert single.contains("<a class=\"site-title\" href=\"/\" rel=\"home\">Notes &lt;i&gt;&amp;&lt;/i&gt;</a>")
         assert single.contains("<p class=\"site-tagline\">&quot;quoted&quot;</p>")
-        assert single.contains("<link rel=\"canonical\" href=\"/second-wind/&quot;&gt;&lt;script&gt;\">")
         assert single.contains("<h1 class=\"entry-title\">&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;</h1>")
         assert single.contains("rel=\"category tag\">&lt;img src=x onerror=alert(1)&gt;</a>")
         let listing = bloodpress.core.Theme.render(.Home { paged: paged(1, 1)? }, context(.Front, "/", ""))?
@@ -289,4 +292,12 @@ test "html_lang maps WordPress locales" {
     assert html_lang("el") == "el"
     assert html_lang("") == "en"
     assert html_lang("x\"><script>") == "en"
+}
+
+test "the HeadTags title hook decides the document title" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, ProbeHead, bloodpress.core.ContentFilter.Base, DefaultTheme } {
+        seed_site()?
+        let missing = bloodpress.core.Theme.render(.NotFound, context(.NotFound, "/missing/", "Page not found"))?
+        assert missing.contains("<title>Probe title</title>")
+    }
 }

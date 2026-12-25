@@ -100,7 +100,8 @@ priv fn render_page(view: bloodpress.core.View, ctx: bloodpress.core.PageContext
 priv fn document(site: Site, ctx: bloodpress.core.PageContext, body_class: str, main: str) -> str needs { sql.Db, bloodpress.core.HeadTags } fails { sql.Error } {
     let extra_head = bloodpress.core.HeadTags.head(ctx)?
     let html: str = "<!doctype html>\n<html lang=\"${esc(site.lang)}\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
-    html.push("<title>${esc(document_title(site, ctx))}</title>\n")
+    let title = bloodpress.core.HeadTags.title(ctx, document_title(site, ctx))?
+    html.push("<title>${esc(title)}</title>\n")
     if !ctx.path.is_empty() { html.push("<link rel=\"canonical\" href=\"${esc(ctx.path)}\">\n") }
     html.push("<meta name=\"color-scheme\" content=\"light dark\">\n<meta name=\"generator\" content=\"bloodpress\">\n")
     html.push("<style>\n")

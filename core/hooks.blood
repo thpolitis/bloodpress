@@ -39,10 +39,13 @@ pub struct PageContext {
 /// Extra HTML for `<head>`: meta tags, canonical links, structured data.
 pub service HeadTags default HeadTags.Base {
     fn head(ctx: PageContext) -> str fails { sql.Error };
+    /// The `<title>` text (unescaped) for `ctx`; `fallback` is the theme's own title.
+    fn title(ctx: PageContext, fallback: str) -> str fails { sql.Error };
 }
 
 pub layer HeadTags.Base: HeadTags {
     fn head(ctx: PageContext) -> str fails { sql.Error } { "" }
+    fn title(ctx: PageContext, fallback: str) -> str fails { sql.Error } { fallback.clone() }
 }
 
 /// Rewrites a post's rendered body before the theme prints it.
