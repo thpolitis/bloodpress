@@ -1,0 +1,110 @@
+/// The public site behind the page cache: requests the cache rules allow are answered from
+/// `bloodpress.core.PageCache` when it holds them, and storable answers are put there after the
+/// site rendered them. Static files (theme assets, uploads) bypass the cache; they are files on
+/// disk already.
+namespace bloodpress.server
+
+/// The response header telling a cache hit (`hit`) from a looked-up miss (`miss`) and a request
+/// the rules keep away from the cache (`bypass`). Sent only while the cache is enabled.
+pub const CACHE_HEADER: str = "X-BP-Cache"
+
+/// The longest `Host` header used in a cache key; longer ones bypass the cache.
+priv const MAX_CACHE_HOST_BYTES: u64 = 255
+
+/// Answers a public (non-admin) request through the page cache.
+pub fn public_response(req: http.Request) -> http.Response needs {
+    sql.Db,
+    bloodpress.core.Theme,
+    bloodpress.core.Redirects,
+    bloodpress.core.Routes,
+    bloodpress.core.PageCache,
+    bloodpress.web.Settings,
+    std.sys.Fs,
+    std.Log,
+} {
+    if !bloodpress.core.PageCache.enabled() || is_static_request(req) { return bloodpress.web.handle(req) }
+    let .Some(key) = cache_key(req) else { return marked(bloodpress.web.handle(req), "bypass") }
+    if bloodpress.core.PageCache.get(key) is .Some(page) { return marked(cached_response(page), "hit") }
+    let answer: http.Response = bloodpress.web.handle(req)
+    if req.method() is .Get {
+        if storable_page(answer) is .Some(page) { bloodpress.core.PageCache.put(key, page) }
+    }
+    marked(move answer, "miss")
+}
+
+/// Whether a static mount (theme assets, uploads) owns `req`'s path.
+priv fn is_static_request(req: http.Request) -> bool needs { bloodpress.web.Settings } {
+    let .Some(path) = (try std.bytes.to_str(req.path())).ok() else { return false }
+    bloodpress.web.match_mount(path, bloodpress.web.Settings.config()) is .Some(_)
+}
+
+/// The cache key for `req`, or `None` when the rules keep it away from the cache: a method other
+/// than `GET` or `HEAD`, an admin path, an admin session cookie (any signed-in user), a path or
+/// query that is not UTF-8 or too long, or a `Host` that is not a plain host name.
+pub fn cache_key(req: http.Request) -> Option<str> {
+    let method: http.Method = req.method()
+    if !(method is .Get || method is .Head) { return .None }
+    if is_admin_path(req.path()) { return .None }
+    if bloodpress.admin.request_cookie(req, bloodpress.admin.SESSION_COOKIE) is .Some(_) { return .None }
+    let .Some(path) = (try std.bytes.to_str(req.path())).ok() else { return .None }
+    let .Some(query) = (try std.bytes.to_str(req.query())).ok() else { return .None }
+    if path.len() > bloodpress.web.MAX_PATH_BYTES || query.len() > bloodpress.web.MAX_QUERY_BYTES { return .None }
+    let host: str = req.header("host") ?? ""
+    if !is_cache_host(host) { return .None }
+    .Some(bloodpress.core.page_cache_key(host, path, query))
+}
+
+/// Whether `host` can go into a cache key: at most `MAX_CACHE_HOST_BYTES` of letters, digits and
+/// `.-_:[]` (names, IPv4 and bracketed IPv6 addresses, ports). Empty is allowed (HTTP/1.0).
+priv fn is_cache_host(host: str) -> bool {
+    if host.len() > MAX_CACHE_HOST_BYTES { return false }
+    for i in 0..host.len() {
+        let c: u8 = host.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == ':' || c == '[' || c == ']'
+        if !ok { return false }
+    }
+    true
+}
+
+/// `answer` as the cache would store it, or `None` when it may not be stored: a status other than
+/// `200`, `301`, `404` or `410`, a `Set-Cookie`, a `Cache-Control` forbidding storage, or a body
+/// that is not text.
+pub fn storable_page(answer: http.Response) -> Option<bloodpress.core.CachedPage> {
+    if !bloodpress.core.is_cacheable_status(answer.status) { return .None }
+    let body: str = match answer.body {
+        .Text(text) => text.clone(),
+        .Empty => "",
+        _ => return .None,
+    }
+    let headers: Vec<(str, str)> = header_pairs(answer.headers)
+    for header in headers {
+        let name: str = std.text.lower(header.0)
+        if name == "set-cookie" { return .None }
+        if name == "cache-control" && bloodpress.core.forbids_storing(header.1) { return .None }
+    }
+    .Some(bloodpress.core.CachedPage { status: answer.status, content_type: answer.content_type.clone(), headers, body })
+}
+
+/// The response for a stored `page`.
+pub fn cached_response(page: bloodpress.core.CachedPage) -> http.Response {
+    let out: http.Response = http.Response { status: page.status, content_type: page.content_type.clone(), headers: "", body: .Text(page.body.clone()) }
+    for header in page.headers { out = out.with_added_header(header.0, header.1) }
+    out
+}
+
+/// The `Name: value` lines of an `http.Response` header block as pairs, values trimmed.
+priv fn header_pairs(lines: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for line in lines.split("\r\n") {
+        let .Some(colon) = (try line.find(":")).ok() else { continue }
+        let name: str = line[..colon].trim()
+        if name.is_empty() { continue }
+        out.push((name, line[colon + 1..].trim()))
+    }
+    out
+}
+
+/// `answer` carrying `CACHE_HEADER: state`.
+priv fn marked(move answer: http.Response, state: str) -> http.Response {
+    answer.with_header(CACHE_HEADER, state)
+}

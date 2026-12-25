@@ -1,0 +1,287 @@
+namespace bloodpress.server
+
+/// An in-memory page cache.
+priv layer MemoryCache: bloodpress.core.PageCache {
+    let entries: std.sync.Shared<std.sync.Mutex<Map<str, bloodpress.core.CachedPage>>> = std.sync.Shared.new_mutex<Map<str, bloodpress.core.CachedPage>>(Map.new())
+
+    fn enabled() -> bool {
+        true
+    }
+
+    fn get(key: str) -> Option<bloodpress.core.CachedPage> {
+        std.sync.Shared.with_mutex(entries, { mut m => m.lookup(key) })
+    }
+
+    fn put(key: str, page: bloodpress.core.CachedPage) {
+        std.sync.Shared.with_mutex(entries, { mut m => m.insert(key.clone(), page.clone()) })
+    }
+}
+
+/// Plugin routes whose answers say how often they ran (`test_runs` option), with the headers and
+/// statuses the cache rules look at.
+priv layer CountedRoutes: bloodpress.core.Routes needs { bloodpress.core.Routes, sql.Db } {
+    fn answer(req: bloodpress.core.PluginRequest) -> Option<bloodpress.core.PluginResponse> fails { sql.Error } {
+        let headers: Vec<(str, str)> = match req.path {
+            "/cookie" => [("Set-Cookie", "theme=dark; Path=/")],
+            "/no-store" => [("Cache-Control", "no-store")],
+            "/private" => [("Cache-Control", "private, max-age=60")],
+            "/no-cache" => [("Cache-Control", "No-Cache")],
+            "/public" => [("Cache-Control", "public, max-age=60"), ("X-Plugin", "yes")],
+            "/counter" | "/created" | "/gone" | "/teapot" => [],
+            _ => return bloodpress.core.Routes.answer(req)?,
+        }
+        let status: u16 = match req.path {
+            "/created" => 201,
+            "/gone" => 410,
+            "/teapot" => 418,
+            _ => 200,
+        }
+        let runs: i64 = std.num.parse_i64(bloodpress.core.option("test_runs")? ?? "0") ?? 0
+        bloodpress.core.set_option("test_runs", "${runs + 1}")?
+        .Some(bloodpress.core.PluginResponse { status, content_type: "text/plain; charset=utf-8", body: "${req.method} ${req.path} run ${runs + 1}", headers })
+    }
+}
+
+/// How often `CountedRoutes` answered.
+priv fn runs() -> i64 needs { sql.Db } fails { sql.Error } {
+    std.num.parse_i64(bloodpress.core.option("test_runs")? ?? "0") ?? 0
+}
+
+priv fn cached_site_config() -> bloodpress.web.Config {
+    bloodpress.web.Config { site_url: "http://example.com", admin_prefix: bloodpress.admin.PREFIX }
+}
+
+priv fn seed_cached_site() needs { sql.Db } fails { sql.Error } {
+    let _ = bloodpress.core.migrate()?
+    bloodpress.core.set_option("blogname", "Aurora")?
+    bloodpress.core.set_option("posts_per_page", "2")?
+}
+
+/// A parsed request with `method`, `target` and the extra `headers` lines (each ending `\r\n`).
+priv fn parsed_request(method: str, target: str, headers: str) -> http.Request fails { std.NotFound } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx.push_str("$method $target HTTP/1.1\r\n$headers\r\n")
+    let scan: u64 = 0
+    let parsed: http.Parsed = http.next_request(rx.view_of(), mut scan, 1048576)
+    let .Whole { req: wire } = parsed else { fail std.NotFound {} }
+    http.Request.from_wire(wire, move rx)
+}
+
+priv fn cache_state(r: http.Response) -> str {
+    r.header(CACHE_HEADER) ?? ""
+}
+
+test "cache keys follow the request rules" {
+    assert cache_key(parsed_request("GET", "/news/?page=2", "Host: Example.COM\r\n")?) == .Some("example.com/news/?page=2")
+    assert cache_key(parsed_request("HEAD", "/news/", "Host: example.com:8080\r\n")?) == .Some("example.com:8080/news/")
+    assert cache_key(parsed_request("GET", "/", "Host: example.com\r\nCookie: theme=dark\r\n")?) == .Some("example.com/")
+    assert cache_key(parsed_request("POST", "/", "Host: example.com\r\n")?) is .None
+    assert cache_key(parsed_request("PUT", "/", "Host: example.com\r\n")?) is .None
+    assert cache_key(parsed_request("GET", "/bp-admin/", "Host: example.com\r\n")?) is .None
+    assert cache_key(parsed_request("GET", "/bp-admin", "Host: example.com\r\n")?) is .None
+    assert cache_key(parsed_request("GET", "/bp-adminx/", "Host: example.com\r\n")?) == .Some("example.com/bp-adminx/")
+    assert cache_key(parsed_request("GET", "/", "Host: example.com\r\nCookie: theme=dark; bp_session=abc\r\n")?) is .None
+    assert cache_key(parsed_request("GET", "/", "Host: example.com\r\nCookie: bp_session=\r\n")?) is .None
+    assert cache_key(parsed_request("GET", "/", "Host: ex%61mple.com\r\n")?) is .None
+    let long_host: str = ""
+    for _ in 0..256 { long_host.push("a") }
+    assert cache_key(parsed_request("GET", "/", "Host: $long_host\r\n")?) is .None
+}
+
+test "only cacheable answers without cookies or no-store are stored" {
+    let ok = http.Response.text(200, "<p>hi</p>").with_content_type("text/html; charset=utf-8").with_added_header("X-Plugin", "yes")
+    let .Some(page) = storable_page(ok) else {
+        assert false
+        return
+    }
+    assert page.status == 200 && page.content_type == "text/html; charset=utf-8" && page.body == "<p>hi</p>"
+    assert page.headers == [("X-Plugin", "yes")]
+    let moved = http.Response.status(301).with_header("Location", "/")
+    assert storable_page(moved) is .Some(_)
+    assert storable_page(http.Response.status(404)) is .Some(_)
+    assert storable_page(http.Response.status(410)) is .Some(_)
+    assert storable_page(http.Response.status(302).with_header("Location", "/")) is .None
+    assert storable_page(http.Response.status(500)) is .None
+    assert storable_page(http.Response.text(200, "x").with_added_header("Set-Cookie", "a=b")) is .None
+    assert storable_page(http.Response.text(200, "x").with_added_header("set-cookie", "a=b")) is .None
+    assert storable_page(http.Response.text(200, "x").with_added_header("Cache-Control", "no-store")) is .None
+    assert storable_page(http.Response.text(200, "x").with_added_header("Cache-Control", "public, Private")) is .None
+    assert storable_page(http.Response.text(200, "x").with_added_header("Cache-Control", "public, max-age=60")) is .Some(_)
+    assert storable_page(http.Response.bytes(200, [0u8, 1, 2])) is .None
+}
+
+test "a cached page answers with the stored status, type, headers and body" {
+    let page = bloodpress.core.CachedPage { status: 301, content_type: "text/plain", headers: [("Location", "/"), ("X-Plugin", "yes"), ("X-Bad", "a\r\nb")], body: "Moved Permanently\n" }
+    let r = cached_response(page)
+    assert r.status == 301
+    assert r.content_type == "text/plain"
+    assert r.header("Location") == .Some("/")
+    assert r.header("X-Plugin") == .Some("yes")
+    assert r.header("X-Bad") is .None
+    assert app_body(r) == "Moved Permanently\n"
+}
+
+test "PageCache.Off leaves every answer as the site gives it" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        seed_cached_site()?
+        provide {
+            bloodpress.core.Theme.Plain,
+            bloodpress.core.Redirects.Base,
+            bloodpress.core.Routes.Base,
+            CountedRoutes,
+            bloodpress.core.AdminPages.Base,
+            bloodpress.core.ContentEvents.Base,
+            bloodpress.core.PageCache.Off,
+            bloodpress.web.Settings.Fixed(move cached_site_config()),
+            std.Log.Null,
+            Server(move open_admin()),
+        } {
+            let first = http.call(.Get, "/counter")
+            let second = http.call(.Get, "/counter")
+            assert app_body(first) == "GET /counter run 1"
+            assert app_body(second) == "GET /counter run 2"
+            assert first.header(CACHE_HEADER) is .None
+            assert second.headers == first.headers
+            assert http.call(.Get, "/").header(CACHE_HEADER) is .None
+        }
+    }
+}
+
+test "a GET is stored and answered again without the plugin or the theme" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        seed_cached_site()?
+        provide {
+            bloodpress.core.Theme.Plain,
+            bloodpress.core.Redirects.Base,
+            bloodpress.core.Routes.Base,
+            CountedRoutes,
+            bloodpress.core.AdminPages.Base,
+            bloodpress.core.ContentEvents.Base,
+            MemoryCache,
+            bloodpress.web.Settings.Fixed(move cached_site_config()),
+            std.Log.Null,
+            Server(move open_admin()),
+        } {
+            let miss = http.call(.Get, "/counter", "Host: Example.com")
+            assert cache_state(miss) == "miss"
+            assert app_body(miss) == "GET /counter run 1"
+            let hit = http.call(.Get, "/counter", "Host: example.COM")
+            assert cache_state(hit) == "hit"
+            assert hit.status == 200
+            assert hit.content_type == "text/plain; charset=utf-8"
+            assert app_body(hit) == "GET /counter run 1"
+            let head = http.call(.Head, "/counter", "Host: example.com")
+            assert cache_state(head) == "hit"
+            assert head.status == 200 && app_body(head) == "GET /counter run 1"
+            assert runs()? == 1
+            assert cache_state(http.call(.Get, "/counter?x=1", "Host: example.com")) == "miss"
+            assert cache_state(http.call(.Get, "/counter", "Host: other.example")) == "miss"
+            assert runs()? == 3
+
+            let home = http.call(.Get, "/", "Host: example.com")
+            assert cache_state(home) == "miss" && app_body(home).contains("<title>Aurora</title>")
+            bloodpress.core.set_option("blogname", "Changed")?
+            let again = http.call(.Get, "/", "Host: example.com")
+            assert cache_state(again) == "hit" && app_body(again).contains("<title>Aurora</title>")
+            assert bloodpress.core.PageCache.get("example.com/") is .Some(_)
+        }
+    }
+}
+
+test "HEAD reads the GET entry but never stores one" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        seed_cached_site()?
+        provide {
+            bloodpress.core.Theme.Plain,
+            bloodpress.core.Redirects.Base,
+            bloodpress.core.Routes.Base,
+            CountedRoutes,
+            bloodpress.core.AdminPages.Base,
+            bloodpress.core.ContentEvents.Base,
+            MemoryCache,
+            bloodpress.web.Settings.Fixed(move cached_site_config()),
+            std.Log.Null,
+            Server(move open_admin()),
+        } {
+            assert cache_state(http.call(.Head, "/counter")) == "miss"
+            assert cache_state(http.call(.Head, "/counter")) == "miss"
+            assert bloodpress.core.PageCache.get("localhost/counter") is .None
+            let get = http.call(.Get, "/counter")
+            assert cache_state(get) == "miss" && app_body(get) == "GET /counter run 3"
+            let head = http.call(.Head, "/counter")
+            assert cache_state(head) == "hit" && app_body(head) == "GET /counter run 3"
+        }
+    }
+}
+
+test "signed-in visitors, other methods and uncacheable answers bypass the cache" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        seed_cached_site()?
+        provide {
+            bloodpress.core.Theme.Plain,
+            bloodpress.core.Redirects.Base,
+            bloodpress.core.Routes.Base,
+            CountedRoutes,
+            bloodpress.core.AdminPages.Base,
+            bloodpress.core.ContentEvents.Base,
+            MemoryCache,
+            bloodpress.web.Settings.Fixed(move cached_site_config()),
+            std.Log.Null,
+            Server(move open_admin()),
+        } {
+            assert cache_state(http.call(.Get, "/counter")) == "miss"
+            let signed_in = http.call(.Get, "/counter", "Cookie: bp_session=AAAA")
+            assert cache_state(signed_in) == "bypass" && app_body(signed_in) == "GET /counter run 2"
+            assert cache_state(http.call(.Get, "/counter", "Cookie: theme=dark")) == "hit"
+            let posted = http.call(.Post, "/counter", "", "a=b")
+            assert cache_state(posted) == "bypass" && app_body(posted) == "POST /counter run 3"
+            assert cache_state(http.call(.Get, "/counter")) == "hit"
+
+            for path in ["/cookie", "/no-store", "/private", "/no-cache", "/created", "/teapot"] {
+                assert cache_state(http.call(.Get, path)) == "miss"
+                assert cache_state(http.call(.Get, path)) == "miss"
+                assert bloodpress.core.PageCache.get("localhost$path") is .None
+            }
+            assert cache_state(http.call(.Get, "/public")) == "miss"
+            let public = http.call(.Get, "/public")
+            assert cache_state(public) == "hit" && public.header("X-Plugin") == .Some("yes")
+            assert public.header("Cache-Control") == .Some("public, max-age=60")
+            assert cache_state(http.call(.Get, "/gone")) == "miss"
+            let gone = http.call(.Get, "/gone")
+            assert cache_state(gone) == "hit" && gone.status == 410
+
+            assert cache_state(http.call(.Get, "/nothing-here/")) == "miss"
+            let missing = http.call(.Get, "/nothing-here/")
+            assert cache_state(missing) == "hit" && missing.status == 404
+            assert cache_state(http.call(.Get, "/page/1/")) == "miss"
+            let moved = http.call(.Get, "/page/1/")
+            assert cache_state(moved) == "hit" && moved.status == 301 && moved.header("Location") == .Some("/")
+        }
+    }
+}
+
+test "static files and the admin never touch the cache" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        seed_cached_site()?
+        provide {
+            bloodpress.core.Theme.Plain,
+            bloodpress.core.Redirects.Base,
+            bloodpress.core.Routes.Base,
+            bloodpress.core.AdminPages.Base,
+            bloodpress.core.ContentEvents.Base,
+            MemoryCache,
+            bloodpress.web.Settings.Fixed(move cached_site_config()),
+            std.Log.Null,
+            Server(move open_admin()),
+        } {
+            let asset = http.call(.Get, "/theme/style.css")
+            assert asset.status == 404 && asset.header(CACHE_HEADER) is .None
+            let upload = http.call(.Get, "/wp-content/uploads/2026/01/a.png")
+            assert upload.header(CACHE_HEADER) is .None
+            let admin = http.call(.Get, "${bloodpress.admin.PREFIX}/")
+            assert admin.status == 303 && admin.header(CACHE_HEADER) is .None
+            assert http.call(.Get, "${bloodpress.admin.PREFIX}/login").header(CACHE_HEADER) is .None
+            assert bloodpress.core.PageCache.get("localhost${bloodpress.admin.PREFIX}/login") is .None
+        }
+    }
+}

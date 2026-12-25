@@ -19,6 +19,7 @@ pub fn main() -> u8 {
                         bloodpress.core.Routes.Base,
                         bloodpress.core.AdminPages.Base,
                         bloodpress.core.ContentEvents.Base,
+                        bloodpress.core.PageCache.Off,
                         bloodpress.theme.default.DefaultTheme,
                     } {
                         bloodpress.server.serve(defaults, opts)
