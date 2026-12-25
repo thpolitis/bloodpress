@@ -9,8 +9,8 @@ bloodpress keeps WordPress's data model and URL semantics: import a WordPress da
 ## Features
 
 - **Importer**: reads `mysqldump`/`mariadb-dump` files (`.sql` or `.sql.gz`) and maps posts, pages, attachments, meta, categories, tags, users, options and navigation menus. PHP-serialized values become JSON; every table it does not map is copied losslessly into `legacy_<table>` for plugin ports. A 21 MB dump imports in about half a second. Malformed dumps fail with a byte offset before anything is written.
-- **Public site**: routing driven by `permalink_structure` (all WordPress rewrite tags), `category_base` and `tag_base`, with WordPress's canonical 301s (`?p=`, wrong slug or category, trailing slashes, `_wp_old_slug`, a previous permalink structure). Front page or latest posts, single posts, hierarchical pages, category, tag, author and search archives, RSS 2.0 feeds, robots.txt, static theme assets and uploads with traversal protection.
-- **Admin** at `/bp-admin`: posts, pages, categories, tags, users, settings and a media library with uploads (JPEG, PNG, GIF, WebP, AVIF, PDF, MP4, MP3; content checked against the extension, WordPress-style file names in `YYYY/MM` folders, image dimensions recorded). Argon2id passwords; imported WordPress hashes (phpass and WordPress 6.8 bcrypt) verify and are upgraded on first login. Hashed session tokens, CSRF tokens on every form, login throttling, roles (administrator, editor, author), strict security headers.
+- **Public site**: routing driven by `permalink_structure` (all WordPress rewrite tags), `category_base` and `tag_base`, with WordPress's canonical 301s (`?p=`, wrong slug or category, trailing slashes, `_wp_old_slug`, a previous permalink structure). Front page or latest posts, single posts, hierarchical pages, category, tag, author and search archives, RSS 2.0 feeds, robots.txt, static theme assets, uploads and plugin-generated media with traversal protection.
+- **Admin** at `/bp-admin`: posts, pages, categories, tags, users, settings and a media library with uploads and permanent deletion (JPEG, PNG, GIF, WebP, AVIF, PDF, MP4, MP3; content checked against the extension, WordPress-style file names in `YYYY/MM` folders, image dimensions recorded). Argon2id passwords; imported WordPress hashes (phpass and WordPress 6.8 bcrypt) verify and are upgraded on first login. Hashed session tokens, CSRF tokens on every form, login throttling, roles (administrator, editor, author), strict security headers.
 - **Default theme**: responsive, accessible, light and dark, with a faithful `wpautop` port, Gutenberg block delimiter stripping, featured images with `srcset`, menus and pagination.
 - **Search**: a full-text index over titles, excerpts and post bodies as plain text, matching Greek and accented Latin with or without accents. Titles rank above excerpts above bodies, then newest first. On 4,000 posts a search takes 0.2 to 9 ms against 25 to 95 ms for a `LIKE` scan.
 - **Plugins**: forwarding layers over hook services: `HeadTags`, `ContentFilter` and `Redirects` for rendering, `Routes` to answer their own URLs (any method), raw or as pages rendered inside the site theme, `AdminPages` for admin screens under `/bp-admin/plugins/` and extra post-editor fields that can refuse a save, `ContentEvents` to hear every change the admin stores, `PageCache` to cache whole public pages under rules the core enforces, `SearchEngine` to answer or rerank the site search, `ResponseFilter` to rewrite every public response (debug toolbars, timing headers), and `migrate_plugin` for their own tables. The core sanitises plugin headers and checks sessions, capabilities and CSRF before a plugin screen runs.
@@ -32,7 +32,7 @@ printf '%s\n' "$ADMIN_PASSWORD" | ./bloodpress user-add --db site.sqlite --login
 
 Open `http://127.0.0.1:8080/` for the site and `http://127.0.0.1:8080/bp-admin/` for the admin. `bloodpress --help` lists every option.
 
-Admin uploads are written into the `--uploads` directory. When that directory belongs to another installation (for example a WordPress site still running against the same files), add `--uploads-read-only`: the public site keeps serving the files, while the admin shows uploads as disabled and refuses new ones. A site's `main` can make this the default with `Defaults { uploads_read_only: true }`.
+Admin uploads are written into the `--uploads` directory. When that directory belongs to another installation (for example a WordPress site still running against the same files), add `--uploads-read-only`: the public site keeps serving the files, while the admin shows uploads as disabled and refuses new ones. A site's `main` can make this the default with `Defaults { uploads_read_only: true }`. Media plugins write the sizes they generate to `--media-dir DIR`, served at `/media-out/`; leave it out when no plugin needs it.
 
 ### Upgrading to 0.5
 
@@ -40,6 +40,13 @@ Plugin editor fields can now refuse a save and keep what was typed. Both changes
 
 - `editor_fields(post: Post)` becomes `editor_fields(post: Post, submitted: Vec<(str, str)>)`. `submitted` holds the form fields when the editor is shown again after a refused save, and `[]` otherwise; forward it to the outer layer.
 - The new `check_editor_fields(post: Post, fields: Vec<(str, str)>) -> Vec<str> fails { sql.Error }` runs before the save. Messages it returns are shown with the core's own errors and nothing is stored. A layer ending in `..` forwards it unchanged; one that implements it calls the outer layer and appends its own messages.
+
+Media changes:
+
+- `ContentChange.PostDeleted` gains `files: Vec<str> = []`: for an attachment deleted permanently, the absolute paths of its original and sizes inside the uploads or media directory. Existing code that constructs or matches `PostDeleted { id, post_type }` keeps compiling; read `files` to clean up.
+- Editors (any attachment) and authors (their own uploads) can delete attachments from the media library. Attachments have no trash, as in WordPress.
+- `--media-dir DIR` (`Defaults.media_dir`, `Defaults.media_prefix`; `bloodpress.web.Config.media_dir`, `media_prefix`) serves plugin-generated media at `/media-out/`, and `bloodpress.admin.Config` gains `media_dir` and `media_base`.
+- The default theme reads `bp_sizes` from `_wp_attachment_metadata` next to `sizes`, with an optional `url` per size.
 
 ### Upgrading to 0.4
 

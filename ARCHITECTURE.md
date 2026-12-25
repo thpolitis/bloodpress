@@ -20,7 +20,7 @@ Every directory below is a member of one Blood workspace (`workspace.blood`).
 
 ## Request flow
 
-1. `bloodpress.server` accepts the connection. Paths under `/bp-admin` go to the admin, which announces every stored change to `ContentEvents`. Static files (theme assets, uploads) go straight to `bloodpress.web.handle`. Every other request is looked up in the `PageCache` when the cache rules allow it; a hit is answered from there and skips steps 2 and 3.
+1. `bloodpress.server` accepts the connection. Paths under `/bp-admin` go to the admin, which announces every stored change to `ContentEvents`. Static files (theme assets, uploads, generated media) go straight to `bloodpress.web.handle`. Every other request is looked up in the `PageCache` when the cache rules allow it; a hit is answered from there and skips steps 2 and 3.
 2. The router serves static mounts, then offers the request (any method) to the `Routes` hook; if no plugin answers, only GET and HEAD continue. It asks the `Redirects` hook, then resolves the path against the site's permalink settings into a `bloodpress.core.View` (front page, single, page, category, tag, author, search, not found; `Plugin` is reserved for themed plugin answers), issuing 301s to canonical URLs where WordPress would. Searches ask the `SearchEngine` hook for the post IDs of the page.
 3. The provided `Theme` layer renders the view, reading anything else it needs (menus, related posts) through `bloodpress.core` store functions, calling `HeadTags.head` inside `<head>` and `ContentFilter.content` on post bodies.
 4. The server stores a cacheable answer in the `PageCache`, then passes the response, from the cache or freshly rendered, through `ResponseFilter` and sends it.
@@ -85,7 +85,7 @@ These four hooks (0.4) let plugins react to changes and take over caching, searc
 ```blood
 pub enum ContentChange {
     PostSaved { id: i64, post_type: str }
-    PostDeleted { id: i64, post_type: str }
+    PostDeleted { id: i64, post_type: str, files: Vec<str> = [] }
     TermsChanged
     MediaUploaded { attachment_id: i64, path: str, url: str, mime: str }
     OptionsChanged
@@ -101,12 +101,15 @@ The admin calls `changed` once a change is stored, never for a refused, invalid 
 |---|---|
 | Create or edit a post or page (fields, status, terms, meta, plugin editor fields) | `PostSaved`, preceded by `TermsChanged` when the save created tags |
 | Restore from the trash | `PostSaved` |
-| Move to the trash, delete permanently | `PostDeleted` |
+| Move to the trash, delete permanently | `PostDeleted` (`files` empty) |
+| Delete an attachment from the media library (0.5.0; attachments have no trash) | `PostDeleted { post_type: "attachment", files }` |
 | Create, edit or delete a category or tag | `TermsChanged` |
 | Upload a file | `MediaUploaded` with the attachment ID, the absolute file path (the server resolves `--uploads` against the working directory), the public URL (absolute when the `siteurl` or `home` option is set) and the media type |
 | Save settings | `OptionsChanged` |
 | Create a user, edit a profile or role, set a password | `UsersChanged` |
 | A plugin screen answers a `POST` with a status below `400` (redirects included) | `PluginChanged { slug }` |
+
+`files` (0.5.0) lists the absolute paths of a deleted attachment's original and of every size its `_wp_attachment_metadata` names in `sizes` and `bp_sizes` (see [Media](#media)), read before the rows are deleted. Only paths of plain segments inside the admin's writable uploads directory or the generated-media directory are listed, so metadata pointing elsewhere (`../`, absolute paths, encoded dot segments) never reaches a plugin; with `--uploads-read-only` nothing under the uploads directory is listed. The files stay on disk for a plugin to remove.
 
 Each write commits before the event fires, so a handler reads the new state. A failing handler cannot undo the change or turn it into an error page: the admin logs the failure through `std.Log` and answers as if it had succeeded. Changes made outside the admin (the importer, `user-add`, plugin code writing the store directly) raise no event. A layer forwards every change, then handles the ones it cares about:
 
@@ -209,6 +212,14 @@ pub layer Timing.Filter: bloodpress.core.ResponseFilter needs { bloodpress.core.
     }
 }
 ```
+
+## Media
+
+Uploads land in the `--uploads` directory as `YYYY/MM/<name>` attachments with WordPress's meta. A media plugin generates other sizes (or formats) and records them in the attachment's `_wp_attachment_metadata`:
+
+- **`sizes`** is WordPress's map: each entry's `file` is a bare name next to the original under the uploads URL.
+- **`bp_sizes`** (0.5.0) has the same shape plus an optional `url`. Plugins write it, for instance when the uploads directory is read-only and generated files go elsewhere. The default theme reads both maps; a `bp_sizes` entry replaces the `sizes` entry of the same name. A `url` that is a site path (`/…`, not `//…`) or an `http(s)://` URL without quotes, spaces, `<`, `>` or backslashes is printed as is; otherwise the entry's `file` next to the original is used. For `PostDeleted.files`, a `url` under the media or uploads URL prefix maps to that directory, anything else to `file` next to the original.
+- **Generated media** (0.5.0) are served from `--media-dir DIR` (or `Defaults.media_dir`) at `/media-out/` (`Defaults.media_prefix`, `bloodpress.web.Config.media_prefix`), resolved to an absolute path at startup. The mount allows the upload file types, has the same traversal and symlink protections, sends the uploads cache lifetime, and is off while `media_dir` is empty. Like every static mount it bypasses the page cache and the response filter.
 
 ## Composition
 
