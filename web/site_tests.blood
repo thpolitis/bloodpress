@@ -95,7 +95,7 @@ priv fn expect_links_resolve() needs { sql.Db, http.App } fails { sql.Error } {
 test "home lists the latest posts with pagination and a 404 past the last page" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             let home = http.call(.Get, "/")
             assert home.status == 200
             assert home.header("Content-Type") == .Some("text/html; charset=utf-8")
@@ -112,7 +112,7 @@ test "home lists the latest posts with pagination and a 404 past the last page" 
 test "a static front page renders at / and its own permalink redirects there" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(true)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             let front = http.call(.Get, "/")
             assert front.status == 200
             assert body_text(front).contains("Front page")
@@ -125,7 +125,7 @@ test "a static front page renders at / and its own permalink redirects there" {
 test "category-base structure: a post renders at its canonical URL" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             let r = http.call(.Get, "/category/news/morning-coffee/101/")
             assert r.status == 200
             assert body_text(r).contains("Body of morning-coffee")
@@ -138,7 +138,7 @@ test "category-base structure: a post renders at its canonical URL" {
 test "category-base structure: wrong slug, wrong category, missing slash and sub-routes redirect" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             let canonical = "/category/news/morning-coffee/101/"
             for path in [
                 "/category/news/wrong-slug/101/",
@@ -161,7 +161,7 @@ test "category-base structure: wrong slug, wrong category, missing slash and sub
 test "split posts answer their pages and redirect past the last one" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             assert http.call(.Get, "/category/news/split-story/104/2/").status == 200
             expect_moved("/category/news/split-story/104/3/", "/category/news/split-story/104/")
             expect_moved("/category/news/split-story/104/2", "/category/news/split-story/104/2/")
@@ -172,7 +172,7 @@ test "split posts answer their pages and redirect past the last one" {
 test "drafts, unknown IDs and attachments are 404s rendered by the theme" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             let draft = http.call(.Get, "/category/news/secret/105/")
             assert draft.status == 404
             assert body_text(draft).contains("Not found")
@@ -187,7 +187,7 @@ test "drafts, unknown IDs and attachments are 404s rendered by the theme" {
 test "old slugs and unknown IDs with a known slug redirect to the post" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             expect_moved("/category/news/old-coffee/999/", "/category/news/morning-coffee/101/")
             expect_moved("/old-coffee/", "/category/news/morning-coffee/101/")
             expect_moved("/category/news/morning-coffee/998/", "/category/news/morning-coffee/101/")
@@ -199,7 +199,7 @@ test "URLs of the previous permalink structure redirect to the current permalink
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
         bloodpress.core.set_option("bp_previous_permalink_structure", "/%category%/%post_id%/%postname%/")?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             expect_moved("/news/101/morning-coffee/", "/category/news/morning-coffee/101/")
             expect_moved("/news/world/103/election-night/", "/category/news/world/election-night/103/")
             expect_moved("/sport/101/morning-coffee/feed/", "/category/news/morning-coffee/101/")
@@ -213,7 +213,7 @@ test "URLs of the previous permalink structure redirect to the current permalink
 test "without a previous structure its URLs are not guessed by ID" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             assert http.call(.Get, "/news/101/other-slug/").status == 404
         }
     }
@@ -222,7 +222,7 @@ test "without a previous structure its URLs are not guessed by ID" {
 test "?p=, ?page_id=, ?cat= and ?author= redirect to permalinks; unknown IDs are 404s" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             expect_moved("/?p=101", "/category/news/morning-coffee/101/")
             expect_moved("/?page_id=201", "/about/team/")
             assert http.call(.Get, "/?p=105").status == 404
@@ -239,7 +239,7 @@ test "?p=, ?page_id=, ?cat= and ?author= redirect to permalinks; unknown IDs are
 test "nested pages resolve by full path and redirect from a short path" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             let team = http.call(.Get, "/about/team/")
             assert team.status == 200
             assert body_text(team).contains("The team")
@@ -254,7 +254,7 @@ test "nested pages resolve by full path and redirect from a short path" {
 test "category archives include child categories, paginate and canonicalize their path" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             assert http.call(.Get, "/category/news/").status == 200
             assert http.call(.Get, "/category/news/page/2/").status == 200
             assert http.call(.Get, "/category/news/page/3/").status == 404
@@ -280,7 +280,7 @@ test "category_posts follows the category tree" {
 test "tag archives match Unicode slugs in any percent-encoding" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             assert http.call(.Get, "/tag/%ce%ba%ce%b1%cf%86%ce%ad%cf%82/").status == 200
             assert http.call(.Get, "/tag/%CE%BA%CE%B1%CF%86%CE%AD%CF%82/").status == 200
             assert http.call(.Get, "/tag/summer/").status == 200
@@ -293,7 +293,7 @@ test "tag archives match Unicode slugs in any percent-encoding" {
 test "author archives render and paginate" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             assert http.call(.Get, "/author/alex-r/").status == 200
             assert http.call(.Get, "/author/alex-r/page/2/").status == 200
             assert http.call(.Get, "/author/alex-r/page/3/").status == 404
@@ -305,7 +305,7 @@ test "author archives render and paginate" {
 test "search answers ?s= in place and /search/<q>/ canonically" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             assert http.call(.Get, "/?s=coffee").status == 200
             assert http.call(.Get, "/search/coffee/").status == 200
             assert http.call(.Get, "/search/match+report/").status == 301
@@ -321,7 +321,7 @@ test "search answers ?s= in place and /search/<q>/ canonically" {
 test "search rejects overlong queries" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             let q: str = "/?s="
             for _ in 0..300 { q.push("a") }
             assert http.call(.Get, q).status == 400
@@ -333,7 +333,7 @@ test "/%postname%/: posts and pages share the root, pages first" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_with("/%postname%/")?
         seed_post(106, "about", "About the post", [3], "2026-03-05 10:00:00")?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             let post = http.call(.Get, "/morning-coffee/")
             assert post.status == 200
             assert body_text(post).contains("Body of morning-coffee")
@@ -362,7 +362,7 @@ test "/%year%/%monthnum%/%postname%/: dates pick between same-slug posts and wro
         seed_with("/%year%/%monthnum%/%postname%/")?
         seed_post(107, "weekly-roundup", "Roundup January", [3], "2026-01-09 10:00:00")?
         seed_post(108, "weekly-roundup", "Roundup February", [3], "2026-02-06 10:00:00")?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             assert http.call(.Get, "/2026/03/morning-coffee/").status == 200
             expect_moved("/2025/01/morning-coffee/", "/2026/03/morning-coffee/")
             expect_moved("/2026/3/morning-coffee/", "/2026/03/morning-coffee/")
@@ -381,7 +381,7 @@ test "/%year%/%monthnum%/%postname%/: dates pick between same-slug posts and wro
 test "/%category%/%postname%/: nested categories, wrong categories redirect, pages still resolve" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_with("/%category%/%postname%/")?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             assert http.call(.Get, "/news/morning-coffee/").status == 200
             assert http.call(.Get, "/news/world/election-night/").status == 200
             expect_moved("/sport/morning-coffee/", "/news/morning-coffee/")
@@ -401,7 +401,7 @@ test "/category/%category%/%postname%/: an existing archive beats a post that ma
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_with("/category/%category%/%postname%/")?
         seed_post(106, "world", "World cup", [4], "2026-03-05 10:00:00")?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             let archive = http.call(.Get, "/category/news/world/")
             assert archive.status == 200
             assert body_text(archive).contains("<title>Κόσμος</title>")
@@ -420,7 +420,7 @@ test "/category/%category%/%postname%/: an existing archive beats a post that ma
 test "/archives/%post_id%: IDs decide, the slash-less permalink is canonical" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_with("/archives/%post_id%")?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             let r = http.call(.Get, "/archives/101")
             assert r.status == 200
             assert body_text(r).contains("Body of morning-coffee")
@@ -440,7 +440,7 @@ test "/archives/%post_id%: IDs decide, the slash-less permalink is canonical" {
 test "the category-base structure: every generated link resolves with 200" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             expect_links_resolve()?
         }
     }
@@ -451,7 +451,7 @@ test "custom category and tag bases drive both links and routes" {
         seed_with("/%postname%/")?
         bloodpress.core.set_option("category_base", "topics")?
         bloodpress.core.set_option("tag_base", "/labels/")?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             assert http.call(.Get, "/topics/news/world/").status == 200
             assert http.call(.Get, "/labels/summer/").status == 200
             assert http.call(.Get, "/topics/news/feed/").status == 200
@@ -466,7 +466,7 @@ test "a previous date structure redirects to the current /%postname%/ permalink"
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_with("/%postname%/")?
         bloodpress.core.set_option("bp_previous_permalink_structure", "/%year%/%monthnum%/%postname%/")?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             expect_moved("/2025/12/morning-coffee/", "/morning-coffee/")
             expect_moved("/2026/03/split-story/2/", "/split-story/2/")
             assert http.call(.Get, "/2025/12/nothing-here/").status == 404
@@ -478,7 +478,7 @@ test "a previous date structure redirects to the current /%postname%/ permalink"
 test "plugin redirects run before routing" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, TestRedirects, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, TestRedirects, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             let r = http.call(.Get, "/category/news/morning-coffee/101/")
             assert r.status == 302
             assert location(r) == "/elsewhere/"
@@ -500,7 +500,7 @@ priv layer TestRedirects: bloodpress.core.Redirects {
 test "only GET and HEAD are allowed on public pages" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             let post = http.call(.Post, "/", "", "a=b")
             assert post.status == 405
             assert post.header("Allow") == .Some("GET, HEAD")
@@ -512,7 +512,7 @@ test "only GET and HEAD are allowed on public pages" {
 test "hostile paths and queries get 400 or 414, never a trap" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             assert http.call(.Get, "/%zz/").status == 400
             assert http.call(.Get, "/%ff/").status == 400
             assert http.call(.Get, "/a/%2e%2e/b/").status == 400
@@ -536,7 +536,7 @@ test "hostile permalink options never trap the router" {
         seed_with("/%year%/%monthnum%/")?
         bloodpress.core.set_option("category_base", "%zz/../")?
         bloodpress.core.set_option("bp_previous_permalink_structure", "%%%%postname%%%")?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             assert http.call(.Get, "/").status == 200
             assert http.call(.Get, "/about/").status == 200
             let archive = http.call(.Get, "/category/news/")
@@ -550,7 +550,7 @@ test "hostile permalink options never trap the router" {
 test "robots.txt follows blog_public and lists the admin prefix" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             let open = http.call(.Get, "/robots.txt")
             assert open.status == 200
             assert body_text(open) == "User-agent: *\nDisallow: /bp-admin/\n"
@@ -562,7 +562,7 @@ test "robots.txt follows blog_public and lists the admin prefix" {
 
 test "store failures answer 500 instead of trapping" {
     provide { std.sys.Host, sql.sqlite.Memory } {
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             assert http.call(.Get, "/").status == 500
             assert http.call(.Get, "/category/news/morning-coffee/101/").status == 500
         }

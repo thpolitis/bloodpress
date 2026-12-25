@@ -1,0 +1,164 @@
+namespace bloodpress.web
+
+/// A plugin owning `/hello.txt` (GET), `/form` (POST), `/headers`, `/bad-status` and `/hostile-type`,
+/// forwarding everything else to the outer `Routes`.
+priv layer TestRoutes: bloodpress.core.Routes needs { bloodpress.core.Routes } {
+    fn answer(req: bloodpress.core.PluginRequest) -> Option<bloodpress.core.PluginResponse> fails { sql.Error } {
+        if req.path == "/hello.txt" && req.method == "GET" {
+            return .Some(bloodpress.core.PluginResponse { content_type: "text/plain; charset=utf-8", body: "hello from ${req.base_url} q=${req.query} ua=${req.user_agent}" })
+        }
+        if req.path == "/form" && req.method == "POST" {
+            return .Some(bloodpress.core.PluginResponse { status: 201, body: "got ${req.body} as ${req.content_type}" })
+        }
+        if req.path == "/headers" {
+            let headers: Vec<(str, str)> = [
+                ("X-Plugin", "yes"),
+                ("Set-Cookie", "theme=dark; Path=/"),
+                ("Set-Cookie", "bp_session=stolen; Path=/"),
+                ("Set-Cookie", "pref=1; Path=/bp-admin/; HttpOnly"),
+                ("Set-Cookie", "pref2=1; path=/bp-admin"),
+                ("X-Injected", "a\r\nSet-Cookie: evil=1"),
+                ("X-Bad\r\nName", "v"),
+                ("Bad Name", "v"),
+                ("", "v"),
+                ("Transfer-Encoding", "chunked"),
+                ("Connection", "close"),
+                ("Content-Length", "1"),
+                ("Content-Type", "text/evil"),
+                ("Location", "/elsewhere/"),
+            ]
+            return .Some(bloodpress.core.PluginResponse { status: 302, body: "moved", headers })
+        }
+        if req.path == "/bad-status" { return .Some(bloodpress.core.PluginResponse { status: 99 }) }
+        if req.path == "/hostile-type" { return .Some(bloodpress.core.PluginResponse { content_type: "text/html\r\nX-Evil: 1", body: "x" }) }
+        bloodpress.core.Routes.answer(req)?
+    }
+}
+
+/// A plugin that fails every request with a store error.
+priv layer FailingRoutes: bloodpress.core.Routes {
+    fn answer(req: bloodpress.core.PluginRequest) -> Option<bloodpress.core.PluginResponse> fails { sql.Error } {
+        fail sql.Error.Usage
+    }
+}
+
+/// A theme that prints the context it was given.
+priv layer ContextTheme: bloodpress.core.Theme {
+    fn render(view: bloodpress.core.View, ctx: bloodpress.core.PageContext) -> str fails { sql.Error } {
+        "kind=${std.text.show(ctx.kind)} base=${ctx.base_url}"
+    }
+}
+
+priv fn set_cookie_values(r: http.Response) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in r.headers.split("\r\n") {
+        if std.text.lower(line).starts_with("set-cookie:") { out.push(line[11..].trim()) }
+    }
+    out
+}
+
+test "plugins answer GET and POST paths before routing" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        seed_site(false)?
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, TestRoutes, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+            let hello = http.call(.Get, "/hello.txt?x=1&y=%20", "User-Agent: probe/1.0")
+            assert hello.status == 200
+            assert hello.header("Content-Type") == .Some("text/plain; charset=utf-8")
+            assert body_text(hello) == "hello from http://127.0.0.1:8080 q=x=1&y=%20 ua=probe/1.0"
+            let form = http.call(.Post, "/form", "Content-Type: application/x-www-form-urlencoded", "name=%CE%BA%CE%B1%CF%86%CE%AD%CF%82")
+            assert form.status == 201
+            assert body_text(form) == "got name=%CE%BA%CE%B1%CF%86%CE%AD%CF%82 as application/x-www-form-urlencoded"
+            assert http.call(.Put, "/form").status == 405
+        }
+    }
+}
+
+test "requests no plugin answers still route, and only GET and HEAD reach the router" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        seed_site(false)?
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, TestRoutes, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+            assert http.call(.Get, "/").status == 200
+            assert http.call(.Get, "/category/news/morning-coffee/101/").status == 200
+            assert http.call(.Head, "/about/").status == 200
+            expect_moved("/?p=101", "/category/news/morning-coffee/101/")
+            assert http.call(.Get, "/nothing-here/").status == 404
+            assert http.call(.Post, "/hello.txt", "", "a=b").status == 405
+            let post = http.call(.Post, "/", "", "a=b")
+            assert post.status == 405
+            assert post.header("Allow") == .Some("GET, HEAD")
+            assert http.call(.Get, "/%zz/").status == 400
+            assert http.call(.Get, "/robots.txt").status == 200
+        }
+    }
+}
+
+test "plugin headers are sanitised: CR/LF, bad names, hop-by-hop and admin cookies are dropped" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        seed_site(false)?
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, TestRoutes, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+            let r = http.call(.Get, "/headers")
+            assert r.status == 302
+            assert r.header("X-Plugin") == .Some("yes")
+            assert r.header("Location") == .Some("/elsewhere/")
+            assert set_cookie_values(r) == ["theme=dark; Path=/"]
+            assert r.header("X-Injected") is .None
+            assert r.header("Transfer-Encoding") is .None
+            assert r.header("Connection") is .None
+            assert r.header("Content-Type") == .Some("text/html; charset=utf-8")
+            assert !r.headers.contains("evil")
+            assert !r.headers.contains("Bad")
+            assert body_text(r) == "moved"
+            let bad = http.call(.Get, "/bad-status")
+            assert bad.status == 500
+            let hostile = http.call(.Get, "/hostile-type")
+            assert hostile.status == 200
+            assert hostile.header("Content-Type") == .Some("application/octet-stream")
+            assert hostile.header("X-Evil") is .None
+        }
+    }
+}
+
+test "allowed_plugin_header keeps ordinary headers and refuses dangerous ones" {
+    let cfg = site_config()
+    assert allowed_plugin_header("Cache-Control", "max-age=60", cfg)
+    assert allowed_plugin_header("Set-Cookie", "consent=yes; Path=/; SameSite=Lax", cfg)
+    assert allowed_plugin_header("X-Tab", "a\tb", cfg)
+    assert !allowed_plugin_header("x-lf", "a\nb", cfg)
+    assert !allowed_plugin_header("x-cr", "a\rb", cfg)
+    assert !allowed_plugin_header("Keep-Alive", "timeout=5", cfg)
+    assert !allowed_plugin_header("UPGRADE", "websocket", cfg)
+    assert !allowed_plugin_header("Set-Cookie", " bp_login_csrf=x", cfg)
+    assert !allowed_plugin_header("Set-Cookie", "a=1; Path = /bp-admin/users", cfg)
+    assert allowed_plugin_header("Set-Cookie", "a=1; Path=/blog/bp-admin", cfg)
+    assert allowed_plugin_header("Set-Cookie", "a=1; Path=/bp-admin", Config {})
+    assert !allowed_plugin_header("Set-Cookie", "bp_session=1", Config {})
+}
+
+test "plugin requests over the body cap get 413 and store failures 500" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        seed_site(false)?
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, TestRoutes, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+            let big: str = ""
+            for _ in 0..(MAX_PLUGIN_BODY_BYTES / 64 + 1) { big.push("0123456789012345678901234567890123456789012345678901234567890123") }
+            assert http.call(.Post, "/form", "", big).status == 413
+        }
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, FailingRoutes, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+            assert http.call(.Get, "/").status == 500
+            assert http.call(.Post, "/form", "", "a=b").status == 500
+        }
+    }
+}
+
+test "rendered pages carry the site URL in their context" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        seed_site(false)?
+        provide { ContextTheme, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+            assert body_text(http.call(.Get, "/")) == "kind=PageKind.Home base=http://127.0.0.1:8080"
+            assert body_text(http.call(.Get, "/about/")) == "kind=PageKind.Page base=http://127.0.0.1:8080"
+            assert body_text(http.call(.Get, "/nothing-here/")) == "kind=PageKind.NotFound base=http://127.0.0.1:8080"
+        }
+        provide { ContextTheme, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move Config {}), std.Log.Null, Site } {
+            assert body_text(http.call(.Get, "/category/news/morning-coffee/101/")) == "kind=PageKind.Single base=https://example.com"
+        }
+    }
+}

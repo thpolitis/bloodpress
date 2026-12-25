@@ -1,0 +1,104 @@
+/// The bridge between HTTP and the `bloodpress.core.Routes` hook: every public request is offered
+/// to plugins as a plain `PluginRequest` before routing, and a plugin's `PluginResponse` is turned
+/// back into an HTTP answer with its headers sanitised.
+namespace bloodpress.web
+
+/// The largest request body handed to plugins (the server's own limit); longer bodies get `413`.
+pub const MAX_PLUGIN_BODY_BYTES: u64 = 1_048_576
+
+/// The longest `User-Agent` and `Content-Type` passed on; longer values are cut.
+priv const MAX_PLUGIN_HEADER_BYTES: u64 = 1024
+
+/// Sent when a plugin's content type cannot go into a header.
+priv const FALLBACK_CONTENT_TYPE: str = "application/octet-stream"
+
+/// Cookie names reserved for bloodpress itself (the admin session and login cookies).
+priv const RESERVED_COOKIE_PREFIX: str = "bp_"
+
+/// Response headers plugins may not set: hop-by-hop and framing headers the server owns, and
+/// `Content-Type`, which comes from `PluginResponse.content_type`.
+priv const DENIED_HEADERS: [str; 10] = ["connection", "keep-alive", "proxy-connection", "proxy-authenticate", "te", "trailer", "transfer-encoding", "upgrade", "content-length", "content-type"]
+
+/// The plugin view of `req`. Fails `413` when the body is longer than `MAX_PLUGIN_BODY_BYTES`;
+/// a body that is not UTF-8 reads as empty. The server does not expose the peer address, so
+/// `remote_addr` stays empty.
+pub fn plugin_request(req: http.Request, raw_path: str, raw_query: str, base_url: str) -> bloodpress.core.PluginRequest fails { BadRequest } {
+    let body_bytes: [u8] = req.body_bytes()
+    if body_bytes.len() > MAX_PLUGIN_BODY_BYTES { fail BadRequest { status: 413 } }
+    bloodpress.core.PluginRequest {
+        method: http.method_name(req.method()),
+        path: raw_path.clone(),
+        query: raw_query.clone(),
+        content_type: header_text(req, "content-type"),
+        body: std.text.from_utf8_slice(body_bytes) ?? "",
+        user_agent: header_text(req, "user-agent"),
+        base_url: base_url.clone(),
+    }
+}
+
+/// The HTTP answer for a plugin's `answer`. A status outside `200..=599` is the plugin's bug and
+/// answers `500`. Headers whose name is not a token or whose value holds CR, LF or another
+/// control byte are dropped, as are `DENIED_HEADERS` and cookies that could reach the admin.
+pub fn plugin_response(answer: bloodpress.core.PluginResponse, cfg: Config) -> http.Response {
+    if answer.status < 200 || answer.status > 599 { return http.Response.status(500) }
+    let content_type: str = if is_header_value(answer.content_type) && !answer.content_type.is_empty() { answer.content_type.clone() } else { FALLBACK_CONTENT_TYPE }
+    let out = http.Response.text(answer.status, answer.body.clone()).with_content_type(content_type)
+    for header in answer.headers {
+        if allowed_plugin_header(header.0, header.1, cfg) { out = out.with_added_header(header.0, header.1) }
+    }
+    out
+}
+
+/// Whether a plugin may send the header `name: value`.
+pub fn allowed_plugin_header(name: str, value: str, cfg: Config) -> bool {
+    if !is_header_name(name) || !is_header_value(value) { return false }
+    let lower = std.text.lower(name)
+    if contains(DENIED_HEADERS, lower) { return false }
+    if lower == "set-cookie" { return !cookie_reaches_admin(value, cfg.admin_prefix) }
+    true
+}
+
+/// Whether the `Set-Cookie` value `cookie` names a reserved `bp_` cookie or is scoped to a path
+/// under `admin_prefix`, where it could shadow or fixate the admin session.
+priv fn cookie_reaches_admin(cookie: str, admin_prefix: str) -> bool {
+    let parts = cookie.split(";")
+    let .Some(first) = parts.get_view(0) else { return true }
+    if first.trim().starts_with(RESERVED_COOKIE_PREFIX) { return true }
+    if admin_prefix.is_empty() { return false }
+    for attr in parts {
+        let pair = attr.trim()
+        let .Some(eq) = (try pair.find("=")).ok() else { continue }
+        if std.text.lower(pair[..eq].trim()) != "path" { continue }
+        let path = pair[eq + 1..].trim()
+        if path.starts_with(admin_prefix) { return true }
+    }
+    false
+}
+
+/// Whether `name` is a non-empty RFC 9110 token.
+priv fn is_header_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        let symbol = c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+        if !alnum && !symbol { return false }
+    }
+    true
+}
+
+/// Whether `value` holds no CR, LF or other control byte (horizontal tab aside).
+priv fn is_header_value(value: str) -> bool {
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if (c < ' ' && c != '\t') || c == 0x7F { return false }
+    }
+    true
+}
+
+/// The request header `name` as text, cut to `MAX_PLUGIN_HEADER_BYTES`, or `""`.
+priv fn header_text(req: http.Request, name: str) -> str {
+    let value = req.header(name) ?? ""
+    if value.len() <= MAX_PLUGIN_HEADER_BYTES { return value }
+    value[..value.floor_char_boundary(MAX_PLUGIN_HEADER_BYTES)].clone()
+}

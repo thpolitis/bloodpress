@@ -19,7 +19,7 @@ test "plain_excerpt strips tags and cuts at the word limit" {
 test "the site feed is RSS 2.0 with escaped titles and absolute links" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             let r = http.call(.Get, "/feed/")
             assert r.status == 200
             assert r.header("Content-Type") == .Some("application/rss+xml; charset=UTF-8")
@@ -43,7 +43,7 @@ test "the site feed is RSS 2.0 with escaped titles and absolute links" {
 test "category, tag and author feeds list their archive and redirect variants to feed/" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             let world = body_text(http.call(.Get, "/category/news/world/feed/"))
             assert world.contains("<title>Example Daily » Κόσμος</title>")
             assert world.contains("election-night")
@@ -63,7 +63,7 @@ test "category, tag and author feeds list their archive and redirect variants to
 test "feeds fall back to the home option when no site URL is configured" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move Config {}), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move Config {}), std.Log.Null, Site } {
             let xml = body_text(http.call(.Get, "/feed/"))
             assert xml.contains("<link>https://example.com/</link>")
         }

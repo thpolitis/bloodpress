@@ -1,4 +1,4 @@
-/// The public request pipeline: static mounts, plugin redirects, then routing driven by the
+/// The public request pipeline: static mounts, plugin routes, plugin redirects, then routing driven by the
 /// site's permalink options into a `bloodpress.core.View` rendered by the provided `Theme`, plus
 /// feeds and robots.txt.
 namespace bloodpress.web
@@ -19,19 +19,25 @@ priv enum Answer {
 
 /// Answers a public-site request. Never traps on request data: malformed paths and queries get
 /// `400`, overlong ones `414`, unknown content `404` rendered by the theme, store failures `500`.
-pub fn handle(req: http.Request) -> http.Response needs { sql.Db, bloodpress.core.Theme, bloodpress.core.Redirects, Settings, std.sys.Fs, std.Log } {
+/// After the static mounts every request, whatever its method, is offered to the
+/// `bloodpress.core.Routes` plugins; only when none answers does routing (GET and HEAD) run.
+pub fn handle(req: http.Request) -> http.Response needs { sql.Db, bloodpress.core.Theme, bloodpress.core.Redirects, bloodpress.core.Routes, Settings, std.sys.Fs, std.Log } {
     let .Some(raw_path) = (try std.text.from_utf8_slice(req.path())).ok() else { return http.Response.status(400) }
     if raw_path.len() > MAX_PATH_BYTES { return http.Response.status(414) }
     let cfg = Settings.config()
     if match_mount(raw_path, cfg) is .Some((mount, rest)) { return serve_static(mount, rest, req, cfg) }
-    let method = req.method()
-    if !(method is .Get || method is .Head) { return http.Response.wrong_method("GET, HEAD") }
     let .Some(raw_query) = (try std.text.from_utf8_slice(req.query())).ok() else { return http.Response.status(400) }
     if raw_query.len() > MAX_QUERY_BYTES { return http.Response.status(414) }
     try {
+        let base_url = site_url(cfg)?
+        if bloodpress.core.Routes.answer(plugin_request(req, raw_path, raw_query, base_url)?)? is .Some(answer) {
+            return plugin_response(answer, cfg)
+        }
+        let method = req.method()
+        if !(method is .Get || method is .Head) { return http.Response.wrong_method("GET, HEAD") }
         let target = parse_target(raw_path)?
         let answer = resolve(raw_path, raw_query, target, cfg)?
-        respond(move answer)?
+        respond(move answer, base_url)?
     } catch {
         BadRequest { status } => http.Response.status(status),
         err => {
@@ -42,7 +48,7 @@ pub fn handle(req: http.Request) -> http.Response needs { sql.Db, bloodpress.cor
 }
 
 /// The public site as an `http.App`: no router table, every request goes to `handle`.
-pub layer Site: http.App needs { sql.Db, bloodpress.core.Theme, bloodpress.core.Redirects, Settings, std.sys.Fs, std.Log } {
+pub layer Site: http.App needs { sql.Db, bloodpress.core.Theme, bloodpress.core.Redirects, bloodpress.core.Routes, Settings, std.sys.Fs, std.Log } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let _ = b.len()
     }
@@ -52,10 +58,11 @@ pub layer Site: http.App needs { sql.Db, bloodpress.core.Theme, bloodpress.core.
     }
 }
 
-priv fn respond(move answer: Answer) -> http.Response needs { bloodpress.core.Theme } fails { sql.Error } {
+/// Renders or sends `answer`; every rendered page's context carries `base_url`.
+priv fn respond(move answer: Answer, base_url: str) -> http.Response needs { bloodpress.core.Theme } fails { sql.Error } {
     match move answer {
         .Render { view, ctx, status } => {
-            let html = bloodpress.core.Theme.render(view, ctx)?
+            let html = bloodpress.core.Theme.render(view, bloodpress.core.PageContext { base_url: base_url.clone(), ..ctx })?
             http.Response.text(status, move html).with_content_type(HTML)
         },
         .Redirect { to, status } => http.Response.status(status).with_header("Location", to),

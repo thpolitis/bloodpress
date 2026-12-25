@@ -30,7 +30,7 @@ test "theme assets are served with content type and cache headers" {
         let tmp = std.r#test.TempDir.with_prefix("bp-static")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let (theme, uploads) = seed_static(tmp.path())?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move static_config(theme, uploads)), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move static_config(theme, uploads)), std.Log.Null, Site } {
             let css = http.call(.Get, "/theme/style.css")
             assert css.status == 200
             assert css.header("Content-Type") == .Some("text/css; charset=utf-8")
@@ -51,7 +51,7 @@ test "uploads are served with a long cache lifetime and case-insensitive extensi
         let tmp = std.r#test.TempDir.with_prefix("bp-static")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let (theme, uploads) = seed_static(tmp.path())?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move static_config(theme, uploads)), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move static_config(theme, uploads)), std.Log.Null, Site } {
             let img = http.call(.Get, "/wp-content/uploads/2026/03/photo.JPG")
             assert img.status == 200
             assert img.header("Content-Type") == .Some("image/jpeg")
@@ -66,7 +66,7 @@ test "PHP sources, dotfiles, unlisted extensions and directories are never serve
         let tmp = std.r#test.TempDir.with_prefix("bp-static")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let (theme, uploads) = seed_static(tmp.path())?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move static_config(theme, uploads)), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move static_config(theme, uploads)), std.Log.Null, Site } {
             assert http.call(.Get, "/theme/functions.php").status == 404
             assert http.call(.Get, "/theme/functions/header.php").status == 404
             assert http.call(.Get, "/theme/package.json").status == 404
@@ -83,7 +83,7 @@ test "traversal attempts are refused" {
         let tmp = std.r#test.TempDir.with_prefix("bp-static")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let (theme, uploads) = seed_static(tmp.path())?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move static_config(theme, uploads)), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move static_config(theme, uploads)), std.Log.Null, Site } {
             for path in [
                 "/theme/../outside.css",
                 "/theme/%2e%2e/outside.css",
@@ -135,7 +135,7 @@ test "mounts follow the configured prefixes and the old defaults route like any 
         assert match_mount("/theme/style.css", cfg) == .None
         assert match_mount("/static/site-theme", cfg) == .None
         assert match_mount("/x/", Config { theme_prefix: "", uploads_prefix: "/x", wp_includes_prefix: "/x/" }) == .Some((Mount.WpIncludes, ""))
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move cfg), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move cfg), std.Log.Null, Site } {
             assert body_text(http.call(.Get, "/static/site-theme/style.css")) == "body{color:red}"
             assert http.call(.Get, "/app/uploads/2026/03/photo.JPG").status == 200
         }
@@ -147,7 +147,7 @@ test "oversized files get 413, unconfigured mounts and other methods are refused
         let tmp = std.r#test.TempDir.with_prefix("bp-static")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let (theme, uploads) = seed_static(tmp.path())?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, Settings.Fixed(move static_config(theme, uploads)), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move static_config(theme, uploads)), std.Log.Null, Site } {
             assert http.call(.Get, "/theme/big.js").status == 413
             assert http.call(.Get, "/wp-includes/css/dist/block-library/theme.min.css").status == 404
             assert http.call(.Post, "/theme/style.css", "", "x").status == 405
