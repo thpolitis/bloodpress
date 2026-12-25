@@ -1,0 +1,35 @@
+namespace bloodpress.core
+
+test "cache keys lowercase the host and keep the path and query as sent" {
+    assert page_cache_key("Example.COM", "/News/", "") == "example.com/News/"
+    assert page_cache_key("example.com:8080", "/", "s=Caf%C3%A9&paged=2") == "example.com:8080/?s=Caf%C3%A9&paged=2"
+    assert page_cache_key("", "/about/", "") == "/about/"
+    assert page_cache_key("example.com", "/a", "") != page_cache_key("example.com", "/A", "")
+    assert page_cache_key("example.com", "/a", "x=1") != page_cache_key("example.com", "/a", "X=1")
+}
+
+test "only 200, 301, 404 and 410 answers are cacheable" {
+    for status in [200u16, 301, 404, 410] { assert is_cacheable_status(status) }
+    for status in [201u16, 204, 302, 303, 307, 308, 400, 403, 405, 414, 422, 500, 503] { assert !is_cacheable_status(status) }
+}
+
+test "Cache-Control no-store, private and no-cache forbid storing in any case and position" {
+    assert forbids_storing("no-store")
+    assert forbids_storing("public, max-age=60, No-Cache")
+    assert forbids_storing("private=\"Set-Cookie\"")
+    assert forbids_storing("  PRIVATE  ")
+    assert forbids_storing("no-cache=\"x-user\", max-age=0")
+    assert !forbids_storing("")
+    assert !forbids_storing("public, max-age=600")
+    assert !forbids_storing("no-transform")
+    assert !forbids_storing("x-private-note=1")
+    assert !forbids_storing("must-revalidate")
+}
+
+test "PageCache.Off is disabled, misses and stores nothing" {
+    provide { PageCache.Off } {
+        assert !PageCache.enabled()
+        PageCache.put("example.com/", CachedPage { status: 200, content_type: "text/html", body: "x" })
+        assert PageCache.get("example.com/") is .None
+    }
+}

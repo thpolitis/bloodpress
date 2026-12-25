@@ -1,0 +1,69 @@
+/// Full-page caching of the public site. The server owns every rule (which requests may be
+/// answered from the cache, which responses may be stored, how keys are built); a `PageCache`
+/// layer only stores pages under the keys it is given and hands them back.
+///
+/// The server consults the cache for `GET` and `HEAD` requests outside the admin that carry no
+/// admin session cookie, keyed by `page_cache_key`. A hit is sent without routing, theme or
+/// plugins; `HEAD` is answered from the `GET` entry. Only `GET` answers are stored, and only those
+/// with a status `is_cacheable_status` accepts, no `Set-Cookie` and no `Cache-Control` that
+/// `forbids_storing` rejects.
+namespace bloodpress.core
+
+/// A public response as the cache stores it.
+@derive(Eq, Show)
+pub struct CachedPage {
+    pub status: u16
+    pub content_type: str
+    /// Every response header except `Content-Type`, in order (`Location` of a redirect, plugin
+    /// headers).
+    pub headers: Vec<(str, str)> = []
+    pub body: str = ""
+}
+
+/// Stores public pages. A cache plugin replaces `PageCache.Off` with its own layer; it may drop
+/// entries whenever it likes (on `ContentEvents`, after a time to live, under memory pressure).
+pub service PageCache default PageCache.Off {
+    /// Whether the cache is in use. When false the server never builds keys, calls `get` or `put`,
+    /// or adds the `X-BP-Cache` header, so the site behaves as if no cache existed.
+    fn enabled() -> bool;
+    /// The page stored under `key`, if any.
+    fn get(key: str) -> Option<CachedPage>;
+    /// Stores `page` under `key`, replacing any earlier entry.
+    fn put(key: str, page: CachedPage);
+}
+
+/// No cache: always misses and stores nothing.
+pub layer PageCache.Off: PageCache {
+    fn enabled() -> bool { false }
+    fn get(key: str) -> Option<CachedPage> { .None }
+    fn put(key: str, page: CachedPage) {}
+}
+
+/// The cache key of a request: `host` lowercased, then the raw `path`, then `?` and `raw_query`
+/// when there is a query (`example.com/news/?page=2`). Paths and queries keep their case and
+/// escapes, so two spellings of one URL are two entries.
+pub fn page_cache_key(host: str, path: str, raw_query: str) -> str {
+    let key: str = std.text.lower(host)
+    key.push(path)
+    if !raw_query.is_empty() {
+        key.push("?")
+        key.push(raw_query)
+    }
+    key
+}
+
+/// Whether a response with `status` may be stored: `200`, `301`, `404` and `410`.
+pub fn is_cacheable_status(status: u16) -> bool {
+    status == 200 || status == 301 || status == 404 || status == 410
+}
+
+/// Whether a `Cache-Control` value forbids storing the response: it names `no-store`, `private`
+/// or `no-cache` (any case, with or without an argument).
+pub fn forbids_storing(cache_control: str) -> bool {
+    for part in cache_control.split(",") {
+        let directive: str = std.text.lower(part.trim())
+        let name: str = if (try directive.find("=")).ok() is .Some(eq) { directive[..eq].trim() } else { directive.clone() }
+        if name == "no-store" || name == "private" || name == "no-cache" { return true }
+    }
+    false
+}
