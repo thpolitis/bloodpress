@@ -1,0 +1,148 @@
+/// Extension points for plugins beyond rendering hooks: answering their own URLs (`Routes`),
+/// adding admin screens and post-editor fields (`AdminPages`), and versioning their own tables
+/// (`migrate_plugin`). The types carry plain values so plugins need no HTTP dependency.
+namespace bloodpress.core
+
+/// A public request offered to plugins before the router resolves it.
+@derive(Eq, Show)
+pub struct PluginRequest {
+    /// `GET`, `HEAD`, `POST`, ...
+    pub method: str
+    /// The raw path, starting with `/`.
+    pub path: str
+    /// The raw query string without `?`.
+    pub query: str = ""
+    pub content_type: str = ""
+    /// The request body as UTF-8 text (empty when the body is not valid UTF-8).
+    pub body: str = ""
+    /// The client address the server saw.
+    pub remote_addr: str = ""
+    /// The value of the `User-Agent` header.
+    pub user_agent: str = ""
+    /// Absolute site URL without a trailing `/`.
+    pub base_url: str = ""
+}
+
+/// A response a plugin sends instead of the routed page.
+@derive(Eq, Show)
+pub struct PluginResponse {
+    pub status: u16 = 200
+    pub content_type: str = "text/html; charset=utf-8"
+    pub body: str = ""
+    /// Extra response headers. Names and values containing CR or LF are dropped by the server.
+    pub headers: Vec<(str, str)> = []
+}
+
+/// Lets plugins answer requests (sitemaps, form endpoints, feeds) before routing. A plugin layer
+/// answers the paths it owns and forwards everything else to the outer `Routes`.
+pub service Routes default Routes.Base {
+    fn answer(req: PluginRequest) -> Option<PluginResponse> fails { sql.Error };
+}
+
+pub layer Routes.Base: Routes {
+    fn answer(req: PluginRequest) -> Option<PluginResponse> fails { sql.Error } { .None }
+}
+
+/// The capability an admin screen requires: `ManageOptions` (administrators), `EditOthersPosts`
+/// (editors and up), `EditPosts` (authors and up).
+@derive(Copy, Eq, Show)
+pub enum AdminCapability {
+    ManageOptions
+    EditOthersPosts
+    EditPosts
+}
+
+/// One entry in the admin menu, served at `/bp-admin/plugins/<slug>`.
+@derive(Eq, Show)
+pub struct AdminMenuItem {
+    /// Lowercase ASCII letters, digits and `-` only; anything else is ignored by the admin.
+    pub slug: str
+    pub title: str
+    pub capability: AdminCapability = .ManageOptions
+}
+
+/// An authenticated admin request for a plugin screen. The admin has already checked the
+/// session, the menu item's capability and, for `POST`, the CSRF token.
+@derive(Eq, Show)
+pub struct AdminRequest {
+    pub user_id: i64
+    pub role: str
+    pub method: str
+    pub slug: str
+    /// The path below `/bp-admin/plugins/<slug>`, starting with `/` (`/` for the screen itself).
+    pub subpath: str = "/"
+    pub query: str = ""
+    /// Decoded form fields of a `POST`, in order.
+    pub fields: Vec<(str, str)> = []
+    /// A hidden `<input>` carrying the CSRF token; print it inside every `<form method="post">`.
+    pub csrf_input: str = ""
+    /// `/bp-admin/plugins/<slug>`, for building links and form actions.
+    pub base_path: str = ""
+}
+
+/// A plugin admin screen. The admin wraps `body_html` in its layout under `title`. A non-empty
+/// `redirect` (an admin path starting with `/bp-admin/`) answers `303` instead.
+@derive(Eq, Show)
+pub struct AdminPage {
+    pub status: u16 = 200
+    pub title: str = ""
+    pub body_html: str = ""
+    pub redirect: str = ""
+}
+
+/// Admin screens and post-editor fields contributed by plugins. Each op of a plugin layer adds
+/// its own part and forwards to the outer `AdminPages`.
+pub service AdminPages default AdminPages.Base {
+    fn menu() -> Vec<AdminMenuItem>;
+    fn page(req: AdminRequest) -> Option<AdminPage> fails { sql.Error };
+    /// Extra HTML printed inside the post and page editor form (inputs named by the plugin).
+    fn editor_fields(post: Post) -> str fails { sql.Error };
+    /// Called after the editor saves `post_id`, with every submitted form field.
+    fn save_editor_fields(post_id: i64, fields: Vec<(str, str)>) fails { sql.Error };
+}
+
+pub layer AdminPages.Base: AdminPages {
+    fn menu() -> Vec<AdminMenuItem> { [] }
+    fn page(req: AdminRequest) -> Option<AdminPage> fails { sql.Error } { .None }
+    fn editor_fields(post: Post) -> str fails { sql.Error } { "" }
+    fn save_editor_fields(post_id: i64, fields: Vec<(str, str)>) fails { sql.Error } {}
+}
+
+/// One versioned schema change of a plugin. `statements` run in order inside one transaction.
+@derive(Eq, Show)
+pub struct PluginMigration {
+    pub version: i64
+    pub name: str
+    pub statements: Vec<str>
+}
+
+/// The applied version of a plugin's schema.
+@derive(sql.Row, Copy)
+priv struct PluginVersion {
+    priv version: i64
+}
+
+/// Applies `plugin`'s migrations newer than its recorded version, each in its own transaction,
+/// and returns how many ran. Versions are tracked per plugin in `bp_plugin_migrations`, apart from
+/// the core schema. Statements are trusted constants from the plugin, never user input.
+pub fn migrate_plugin(plugin: str, migrations: Vec<PluginMigration>) -> u64 needs { sql.Db } fails { sql.Error } {
+    if plugin.is_empty() { fail sql.Error.Usage }
+    let _ = sql"CREATE TABLE IF NOT EXISTS bp_plugin_migrations (plugin TEXT NOT NULL, version INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY (plugin, version))".exec()?
+    let current: i64 = sql"SELECT coalesce(max(version), 0) AS version FROM bp_plugin_migrations WHERE plugin = $plugin".query_one<PluginVersion>()?.version
+    let applied: u64 = 0
+    let last: i64 = current
+    for m in migrations {
+        if m.version <= last { continue }
+        let version = m.version
+        let name = m.name.clone()
+        let _ = sql.tx_write({ mut tx: sql.Tx =>
+            for stmt in m.statements {
+                let _ = tx.exec(sql.frag(stmt))?
+            }
+            tx.exec(sql"INSERT INTO bp_plugin_migrations (plugin, version, name) VALUES ($plugin, $version, $name)")?
+        })?
+        last = version
+        applied += 1
+    }
+    applied
+}

@@ -31,6 +31,9 @@ pub struct PageContext {
     pub term_id: i64 = 0
     pub author_id: i64 = 0
     pub page: i64 = 1
+    /// Absolute site URL without a trailing `/` (`https://example.com`), for canonical links,
+    /// Open Graph tags and sitemaps. Empty when unknown.
+    pub base_url: str = ""
 }
 
 /// Extra HTML for `<head>`: meta tags, canonical links, structured data.

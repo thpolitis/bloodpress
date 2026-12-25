@@ -1,0 +1,43 @@
+namespace bloodpress.core
+
+priv fn notes_migrations() -> Vec<PluginMigration> {
+    [
+        PluginMigration { version: 1, name: "notes", statements: ["CREATE TABLE notes_plugin (id INTEGER PRIMARY KEY, body TEXT NOT NULL)"] },
+        PluginMigration { version: 2, name: "seed", statements: ["INSERT INTO notes_plugin (body) VALUES ('a')", "INSERT INTO notes_plugin (body) VALUES ('b')"] },
+    ]
+}
+
+test "plugin migrations apply once, in order, per plugin" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate()?
+        assert migrate_plugin("notes", notes_migrations())? == 2
+        assert migrate_plugin("notes", notes_migrations())? == 0
+        assert sql"SELECT count(*) FROM notes_plugin".scalar<i64>()? == 2
+        let other: Vec<PluginMigration> = [PluginMigration { version: 1, name: "t", statements: ["CREATE TABLE other_plugin (id INTEGER PRIMARY KEY)"] }]
+        assert migrate_plugin("other", other)? == 1
+    }
+}
+
+test "a failing plugin migration rolls back and stops" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate()?
+        let broken: Vec<PluginMigration> = [
+            PluginMigration { version: 1, name: "ok", statements: ["CREATE TABLE ok_plugin (id INTEGER PRIMARY KEY)"] },
+            PluginMigration { version: 2, name: "bad", statements: ["INSERT INTO ok_plugin (id) VALUES (1)", "INSERT INTO missing_table VALUES (1)"] },
+        ]
+        let outcome = try migrate_plugin("ok", broken)
+        assert outcome.is_err()
+        assert sql"SELECT count(*) FROM ok_plugin".scalar<i64>()? == 0
+        assert sql"SELECT max(version) FROM bp_plugin_migrations WHERE plugin = 'ok'".scalar<i64>()? == 1
+    }
+}
+
+test "default plugin layers do nothing" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Routes.Base, AdminPages.Base } {
+        assert Routes.answer(PluginRequest { method: "GET", path: "/sitemap.xml" })? is .None
+        assert AdminPages.menu().is_empty()
+        assert AdminPages.page(AdminRequest { user_id: 1, role: "administrator", method: "GET", slug: "x" })? is .None
+        assert AdminPages.editor_fields(Post {})? == ""
+        AdminPages.save_editor_fields(1, [])?
+    }
+}
