@@ -19,6 +19,9 @@ namespace bloodpress.server
 /// Read-only WAL connections answering page queries next to the single writer.
 pub const DB_READERS: u64 = 4
 
+/// The request body limit of `http` (1 MiB), kept when uploads are disabled.
+pub const DEFAULT_MAX_BODY_BYTES: u64 = 1_048_576
+
 /// The longest password accepted on standard input.
 const MAX_PASSWORD_BYTES: u64 = 4096
 
@@ -46,7 +49,7 @@ pub struct ServeArgs {
     priv port: u16 = 8080,
     @cli.Command(long: "host", value_name: "IPV4", help: "IPv4 address to bind (0.0.0.0 for every interface)")
     priv host: str = "127.0.0.1",
-    @cli.Command(long: "uploads", value_name: "DIR", help: "Directory of uploaded media")
+    @cli.Command(long: "uploads", value_name: "DIR", help: "Directory of uploaded media; admin uploads are written here")
     priv uploads: Option<str> = .None,
     @cli.Command(long: "theme-dir", value_name: "DIR", help: "Directory of the theme's static assets")
     priv theme_dir: Option<str> = .None,
@@ -150,11 +153,12 @@ pub fn serve(defaults: Defaults, opts: ServeArgs) -> u8 needs {
     }
     warn_missing_dir(name, "--theme-dir", cfg.theme_dir)
     warn_missing_dir(name, "--uploads", cfg.uploads_dir)
+    let max_body: u64 = request_body_limit(admin_config(cfg))
     let listen_url = "http://${opts.host}:${opts.port}"
     let migrated = try { bloodpress.core.migrate()? } catch { err => return database_failed(defaults, opts.db, std.text.show(err)) }
     let _ = migrated
     provide { bloodpress.web.Settings.Fixed(move cfg), StderrLog, Server } {
-        listen(addr, opts.port, "$name: serving ${opts.db} at $listen_url (admin at $listen_url${bloodpress.admin.PREFIX}/)")
+        listen(addr, opts.port, max_body, "$name: serving ${opts.db} at $listen_url (admin at $listen_url${bloodpress.admin.PREFIX}/)")
     }
 }
 
@@ -240,15 +244,16 @@ pub fn first_line(text: str) -> str {
     text[..cut].clone()
 }
 
-/// Serves the provided `http.App` on `addr:port` until SIGINT or SIGTERM; returns the exit status.
-priv fn listen(addr: u32, port: u16, banner: str) -> u8 needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+/// Serves the provided `http.App` on `addr:port`, accepting request bodies up to `max_body`
+/// bytes, until SIGINT or SIGTERM; returns the exit status.
+priv fn listen(addr: u32, port: u16, max_body: u64, banner: str) -> u8 needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
     try {
         let listener = http.listen_on(addr, port)?
         defer { std.sys.Net.close(move listener) ?? () }
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer signals.close() ?? ()
         std.sys.Stdio.eprintln(banner)
-        http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+        http.serve_on_signals(listener, signals, http.ServeOptions { config: http.Config { max_body } }, { _ => .Continue })?
         0
     } catch {
         std.sys.IoError { path, kind } => {
@@ -278,16 +283,28 @@ pub layer Server: http.App needs {
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if is_admin_path(req.path()) { return bloodpress.admin.handle_with(admin_config(bloodpress.web.Settings.config()), req) }
+        if is_admin_path(req.path()) { return bloodpress.admin.handle_with_uploads(admin_config(bloodpress.web.Settings.config()), req) }
         bloodpress.web.handle(req)
     }
 }
 
-/// The admin settings that follow the site's: media thumbnails use the configured uploads prefix.
+/// The admin settings that follow the site's: media thumbnails use the configured uploads prefix,
+/// uploads go to the served uploads directory, and no upload may exceed what the site serves.
 pub fn admin_config(site: bloodpress.web.Config) -> bloodpress.admin.Config {
     let prefix: str = site.uploads_prefix.clone()
     let base: str = if prefix.ends_with("/") { prefix[..prefix.len() - 1].clone() } else { prefix }
-    bloodpress.admin.Config { uploads_base: base }
+    bloodpress.admin.Config {
+        uploads_base: base,
+        uploads_dir: site.uploads_dir.clone(),
+        max_upload_bytes: std.num.min(bloodpress.admin.DEFAULT_MAX_UPLOAD_BYTES, site.max_static_bytes),
+    }
+}
+
+/// The largest request body to accept: `http`'s 1 MiB default, raised to fit the admin's largest
+/// upload when uploads are enabled. `http` has no per-route limit, so it applies to every request.
+pub fn request_body_limit(admin: bloodpress.admin.Config) -> u64 {
+    if admin.uploads_dir.is_empty() { return DEFAULT_MAX_BODY_BYTES }
+    std.num.max(DEFAULT_MAX_BODY_BYTES, bloodpress.admin.upload_body_limit(admin.max_upload_bytes))
 }
 
 /// Whether `path` is `PREFIX` itself or below it (`/bp-admin`, `/bp-admin/...`), but not a

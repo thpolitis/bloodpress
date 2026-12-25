@@ -64,3 +64,18 @@ test "the admin uses the site's uploads prefix" {
     assert admin_config(bloodpress.web.Config { uploads_prefix: "/app/uploads/" }).uploads_base == "/app/uploads"
     assert admin_config(bloodpress.web.Config {}).uploads_base == "/wp-content/uploads"
 }
+
+test "the admin stores uploads in the served uploads directory within the served size" {
+    let admin = admin_config(bloodpress.web.Config { uploads_dir: "/srv/uploads", max_static_bytes: 1000 })
+    assert admin.uploads_dir == "/srv/uploads"
+    assert admin.max_upload_bytes == 1000
+    assert admin_config(bloodpress.web.Config {}).uploads_dir == ""
+    assert admin_config(bloodpress.web.Config {}).max_upload_bytes == bloodpress.admin.DEFAULT_MAX_UPLOAD_BYTES
+}
+
+test "the request body limit grows to fit uploads only when they are enabled" {
+    assert request_body_limit(bloodpress.admin.Config {}) == DEFAULT_MAX_BODY_BYTES
+    let uploading = bloodpress.admin.Config { uploads_dir: "/srv/uploads" }
+    assert request_body_limit(uploading) == bloodpress.admin.DEFAULT_MAX_UPLOAD_BYTES + bloodpress.admin.MULTIPART_OVERHEAD_BYTES
+    assert request_body_limit(bloodpress.admin.Config { uploads_dir: "/srv/uploads", max_upload_bytes: 10 }) == DEFAULT_MAX_BODY_BYTES
+}
