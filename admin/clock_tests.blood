@@ -72,3 +72,47 @@ test "datetime-local values are derived from stored times" {
     assert datetime_input_value("") == ""
     assert datetime_input_value("0000-00-00 00:00:00") == ""
 }
+
+test "an unchanged publish date keeps the stored text, seconds and all" {
+    // imported with post_date_gmt equal to post_date
+    let same: PublishDates = publish_dates("2026-07-15T12:34", "2026-07-15 12:34:56", "2026-07-15 12:34:56", ATHENS, 0) ?? PublishDates {}
+    assert same == PublishDates { utc: parse_datetime("2026-07-15 12:34:56") ?? 0, at: "2026-07-15 12:34:56", local: "2026-07-15 12:34:56" }
+    let usual: PublishDates = publish_dates("2026-07-15 12:34:10", "2026-07-15 09:34:56", "2026-07-15 12:34:56", ATHENS, 0) ?? PublishDates {}
+    assert usual.at == "2026-07-15 09:34:56" && usual.local == "2026-07-15 12:34:56"
+    let empty: PublishDates = publish_dates("", "2026-07-15 12:34:56", "2026-07-15 12:34:56", ATHENS, 0) ?? PublishDates {}
+    assert empty == same
+}
+
+test "a changed publish date is read in the site zone" {
+    let moved: PublishDates = publish_dates("2026-07-15T12:35", "2026-07-15 12:34:56", "2026-07-15 12:34:56", ATHENS, 0) ?? PublishDates {}
+    assert moved == PublishDates { utc: parse_datetime("2026-07-15 09:35:00") ?? 0, at: "2026-07-15 09:35:00", local: "2026-07-15 12:35:00" }
+    let offset: PublishDates = publish_dates("2026-07-15T12:00", "", "", zone_from_options("", "-3.5"), 0) ?? PublishDates {}
+    assert offset.at == "2026-07-15 15:30:00" && offset.local == "2026-07-15 12:00:00"
+    assert publish_dates("2026-02-30T10:00", "2026-07-15 09:34:56", "2026-07-15 12:34:56", ATHENS, 0) is .None
+}
+
+test "publish dates around the autumn and spring clock changes" {
+    // the second, winter 03:30 of 2026-10-25 survives an unchanged save
+    let repeated: PublishDates = publish_dates("2026-10-25T03:30", "2026-10-25 01:30:07", "2026-10-25 03:30:07", ATHENS, 0) ?? PublishDates {}
+    assert repeated.at == "2026-10-25 01:30:07" && repeated.local == "2026-10-25 03:30:07"
+    // moving to the last summer minute and the first winter one
+    let summer: PublishDates = publish_dates("2026-10-25T02:59", "2026-10-25 01:30:07", "2026-10-25 03:30:07", ATHENS, 0) ?? PublishDates {}
+    assert summer.at == "2026-10-24 23:59:00"
+    let winter: PublishDates = publish_dates("2026-10-25T04:00", "2026-10-25 01:30:07", "2026-10-25 03:30:07", ATHENS, 0) ?? PublishDates {}
+    assert winter.at == "2026-10-25 02:00:00"
+    let skipped: PublishDates = publish_dates("2026-03-29T03:30", "", "", ATHENS, 0) ?? PublishDates {}
+    assert skipped.at == "2026-03-29 01:30:00" && skipped.local == "2026-03-29 04:30:00"
+}
+
+test "new posts and missing stored columns derive what is absent" {
+    let now: i64 = parse_datetime("2026-12-24 12:00:00") ?? 0
+    let fresh: PublishDates = publish_dates("", "", "", ATHENS, now) ?? PublishDates {}
+    assert fresh == PublishDates { utc: now, at: "2026-12-24 12:00:00", local: "2026-12-24 14:00:00" }
+    let typed: PublishDates = publish_dates("2026-07-15T12:34", "", "", ATHENS, now) ?? PublishDates {}
+    assert typed.at == "2026-07-15 09:34:00" && typed.local == "2026-07-15 12:34:00"
+    // a draft imported with a zero post_date_gmt keeps its local time and gains a UTC one
+    let draft: PublishDates = publish_dates("2026-07-15T12:34", "", "2026-07-15 12:34:56", ATHENS, now) ?? PublishDates {}
+    assert draft.at == "2026-07-15 09:34:56" && draft.local == "2026-07-15 12:34:56"
+    let no_local: PublishDates = publish_dates("", "2026-07-15 09:34:56", "", ATHENS, now) ?? PublishDates {}
+    assert no_local.at == "2026-07-15 09:34:56" && no_local.local == "2026-07-15 12:34:56"
+}

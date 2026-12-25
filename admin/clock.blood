@@ -81,6 +81,44 @@ pub fn datetime_input_value(stored: str) -> str {
     out
 }
 
+/// A post's publish time: the UTC instant and the `published_at` (UTC) and `published_local`
+/// (site time) text to store.
+@derive(Eq, Show)
+pub struct PublishDates {
+    pub utc: i64 = 0
+    pub at: str = ""
+    pub local: str = ""
+}
+
+/// The publish dates an editor save stores. `input` is the submitted site-time `post_date`;
+/// `stored_at` and `stored_local` are the post's current `published_at` and `published_local`
+/// (empty for a new post). When `input` is empty or names the same minute as `stored_local` (the
+/// precision the form shows), the stored text is kept byte for byte, seconds included, and only a
+/// missing or malformed column is derived from the other, so saving a post never moves it, even
+/// imported data whose `post_date_gmt` equals `post_date`. A changed `input` is read in `zone`.
+/// `None` when `input` is malformed.
+pub fn publish_dates(input: str, stored_at: str, stored_local: str, zone: Zone, now: i64) -> Option<PublishDates> {
+    let kept_local: Option<i64> = parse_datetime(stored_local)
+    if !input.trim().is_empty() {
+        let .Some(local) = parse_datetime(input) else { return .None }
+        let unchanged: bool = if kept_local is .Some(kept) { floor_div(kept, 60) == floor_div(local, 60) } else { false }
+        if !unchanged { return .Some(derived_publish_dates(zone, local_to_utc(zone, local))) }
+    }
+    if parse_datetime(stored_at) is .Some(utc) {
+        let local: str = if kept_local is .Some(_) { stored_local.clone() } else { format_datetime(utc_to_local(zone, utc)) }
+        return .Some(PublishDates { utc, at: stored_at.clone(), local })
+    }
+    if kept_local is .Some(local) {
+        let utc: i64 = local_to_utc(zone, local)
+        return .Some(PublishDates { utc, at: format_datetime(utc), local: stored_local.clone() })
+    }
+    .Some(derived_publish_dates(zone, now))
+}
+
+priv fn derived_publish_dates(zone: Zone, utc: i64) -> PublishDates {
+    PublishDates { utc, at: format_datetime(utc), local: format_datetime(utc_to_local(zone, utc)) }
+}
+
 /// The zone the site options describe: a known `timezone_string`, else a `UTC±H[:MM]` string,
 /// else the numeric `gmt_offset` hours (`2`, `-3.5`), else UTC.
 pub fn zone_from_options(timezone_string: str, gmt_offset: str) -> Zone {

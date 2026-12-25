@@ -247,9 +247,10 @@ pub fn site_zone() -> Zone needs { sql.Db } fails { sql.Error } {
 
 /// Validates and stores the editor form; `id` 0 creates an entry of `new_kind`. The messages of
 /// `AdminPages.check_editor_fields` join the core's own errors, and any error re-shows the editor
-/// with `422` and stores nothing. After a successful save every submitted field goes to
-/// `AdminPages.save_editor_fields`, then `ContentEvents` hears `PostSaved`, preceded by
-/// `TermsChanged` when the save created tags.
+/// with `422` and stores nothing. The publish date follows `publish_dates`: left as shown, the
+/// stored `published_at` and `published_local` are kept exactly. After a successful save every
+/// submitted field goes to `AdminPages.save_editor_fields`, then `ContentEvents` hears
+/// `PostSaved`, preceded by `TermsChanged` when the save created tags.
 pub fn post_save(auth: Auth, new_kind: str, id: i64, f: Fields) -> http.Response needs { sql.Db, bloodpress.core.AdminPages, bloodpress.core.ContentEvents, std.Log, std.sys.Clock } fails { sql.Error } {
     let base: bloodpress.core.Post = if id == 0 {
         if !can_create(auth.user, new_kind) { return forbidden() }
@@ -278,17 +279,13 @@ pub fn post_save(auth: Auth, new_kind: str, id: i64, f: Fields) -> http.Response
     }
     if base.status == "trash" { status = "trash" }
     let date_input: str = f.trimmed("post_date")
-    let published_utc: i64 = now
-    if !date_input.is_empty() {
-        if parse_datetime(date_input) is .Some(local) {
-            published_utc = local_to_utc(zone, local)
-        } else {
-            errors.push("The publish date is not a valid date and time.")
-        }
-    } else if parse_datetime(base.published_at) is .Some(kept) {
-        published_utc = kept
+    let dates: PublishDates = if publish_dates(date_input, base.published_at, base.published_local, zone, now) is .Some(resolved) {
+        resolved
+    } else {
+        errors.push("The publish date is not a valid date and time.")
+        publish_dates("", base.published_at, base.published_local, zone, now) ?? PublishDates {}
     }
-    if status == "publish" && published_utc > now { status = "future" }
+    if status == "publish" && dates.utc > now { status = "future" }
     let slug_source: str = f.trimmed("post_name")
     let slug: str = slugify(if slug_source.is_empty() { title.clone() } else { slug_source.clone() })
     if slug.is_empty() { slug = base.kind.clone() }
@@ -336,8 +333,8 @@ pub fn post_save(auth: Auth, new_kind: str, id: i64, f: Fields) -> http.Response
         slug: slug.clone(),
         parent_id,
         menu_order,
-        published_at: format_datetime(published_utc),
-        published_local: format_datetime(utc_to_local(zone, published_utc)),
+        published_at: dates.at,
+        published_local: dates.local,
         modified_at: format_datetime(now),
         ..base.clone()
     }

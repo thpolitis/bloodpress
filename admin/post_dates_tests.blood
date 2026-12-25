@@ -1,0 +1,106 @@
+namespace bloodpress.admin
+
+/// Saves a published post with the given stored dates, as the importer writes them.
+priv fn seed_dated_post(published_at: str, published_local: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    bloodpress.core.save_post(bloodpress.core.Post { title: "News", slug: "news", status: "publish", content: "καφές", published_at: published_at.clone(), published_local: published_local.clone(), modified_at: published_at.clone() })?
+}
+
+/// The editor form for post `id` with `post_date` set to `date` (urlencoded).
+priv fn dated_body(token: str, date: str) -> str {
+    "_csrf=$token&post_title=News+again&post_name=news&content=x&excerpt=&post_status=publish&post_date=$date&tags_input="
+}
+
+test "saving an imported post without touching the date keeps both stored dates" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null } {
+        set_test_time()
+        seed_site()?
+        // WordPress tolerated post_date_gmt equal to post_date; both carry seconds
+        let same: i64 = seed_dated_post("2026-07-15 12:34:56", "2026-07-15 12:34:56")?
+        let usual: i64 = seed_dated_post("2026-07-15 09:34:56", "2026-07-15 12:34:56")?
+        let cookie: str = login_as("admin", "correct horse")?
+        let token: str = csrf_for("/bp-admin/edit/$same", cookie)?
+        assert find_text(body_of(get("/bp-admin/edit/$same", cookie)?), "value=\"2026-07-15T12:34\"") is .Some(_)
+        for id in [same, usual] {
+            let before: bloodpress.core.Post = bloodpress.core.post(id)? ?? fail std.NotFound {}
+            let saved: http.Response = post("/bp-admin/edit/$id", cookie, dated_body(token, "2026-07-15T12%3A34"))?
+            assert saved.status == 303
+            let after: bloodpress.core.Post = bloodpress.core.post(id)? ?? fail std.NotFound {}
+            assert after.title == "News again"
+            assert after.status == "publish"
+            assert after.published_at == before.published_at
+            assert after.published_local == before.published_local
+            assert after.modified_at == format_datetime(TEST_NOW)
+        }
+    }
+}
+
+test "changing the date in the editor derives UTC from the site zone" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null } {
+        set_test_time()
+        seed_site()?
+        let id: i64 = seed_dated_post("2026-07-15 12:34:56", "2026-07-15 12:34:56")?
+        let cookie: str = login_as("admin", "correct horse")?
+        let token: str = csrf_for("/bp-admin/edit/$id", cookie)?
+        assert post("/bp-admin/edit/$id", cookie, dated_body(token, "2026-07-15T12%3A35"))?.status == 303
+        let moved: bloodpress.core.Post = bloodpress.core.post(id)? ?? fail std.NotFound {}
+        assert moved.published_local == "2026-07-15 12:35:00"
+        assert moved.published_at == "2026-07-15 09:35:00"
+        // winter time in Athens is UTC+2
+        assert post("/bp-admin/edit/$id", cookie, dated_body(token, "2026-01-15T12%3A00"))?.status == 303
+        let winter: bloodpress.core.Post = bloodpress.core.post(id)? ?? fail std.NotFound {}
+        assert winter.published_local == "2026-01-15 12:00:00"
+        assert winter.published_at == "2026-01-15 10:00:00"
+    }
+}
+
+test "an unchanged save keeps the second instance of a repeated autumn hour" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null } {
+        set_test_time()
+        seed_site()?
+        // 03:30 on 2026-10-25 happens twice in Athens; this post was published at the winter one
+        let id: i64 = seed_dated_post("2026-10-25 01:30:07", "2026-10-25 03:30:07")?
+        let cookie: str = login_as("admin", "correct horse")?
+        let token: str = csrf_for("/bp-admin/edit/$id", cookie)?
+        assert post("/bp-admin/edit/$id", cookie, dated_body(token, "2026-10-25T03%3A30"))?.status == 303
+        let kept: bloodpress.core.Post = bloodpress.core.post(id)? ?? fail std.NotFound {}
+        assert kept.published_at == "2026-10-25 01:30:07"
+        assert kept.published_local == "2026-10-25 03:30:07"
+        // moving it to the skipped spring hour reads as one hour later
+        assert post("/bp-admin/edit/$id", cookie, dated_body(token, "2026-03-29T03%3A30"))?.status == 303
+        let skipped: bloodpress.core.Post = bloodpress.core.post(id)? ?? fail std.NotFound {}
+        assert skipped.published_at == "2026-03-29 01:30:00"
+        assert skipped.published_local == "2026-03-29 04:30:00"
+    }
+}
+
+test "new posts still derive their dates from the form or the clock" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null } {
+        set_test_time()
+        seed_site()?
+        let cookie: str = login_as("admin", "correct horse")?
+        let token: str = csrf_for("/bp-admin/posts/new", cookie)?
+        let dated: i64 = edited_id(location_of(post("/bp-admin/posts/new", cookie, "_csrf=$token&post_title=Dated&post_status=publish&post_date=2026-07-15T12%3A34")?))
+        let p: bloodpress.core.Post = bloodpress.core.post(dated)? ?? fail std.NotFound {}
+        assert p.published_local == "2026-07-15 12:34:00"
+        assert p.published_at == "2026-07-15 09:34:00"
+        let undated: i64 = edited_id(location_of(post("/bp-admin/posts/new", cookie, "_csrf=$token&post_title=Undated&post_status=publish")?))
+        let q: bloodpress.core.Post = bloodpress.core.post(undated)? ?? fail std.NotFound {}
+        assert q.published_at == "2026-12-24 12:00:00"
+        assert q.published_local == "2026-12-24 14:00:00"
+    }
+}
+
+test "a site without timezone_string reads dates with gmt_offset" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null } {
+        set_test_time()
+        seed_site()?
+        bloodpress.core.set_option("timezone_string", "")?
+        bloodpress.core.set_option("gmt_offset", "-3.5")?
+        let cookie: str = login_as("admin", "correct horse")?
+        let token: str = csrf_for("/bp-admin/posts/new", cookie)?
+        let id: i64 = edited_id(location_of(post("/bp-admin/posts/new", cookie, "_csrf=$token&post_title=Offset&post_status=publish&post_date=2026-07-15T12%3A00")?))
+        let p: bloodpress.core.Post = bloodpress.core.post(id)? ?? fail std.NotFound {}
+        assert p.published_local == "2026-07-15 12:00:00"
+        assert p.published_at == "2026-07-15 15:30:00"
+    }
+}
