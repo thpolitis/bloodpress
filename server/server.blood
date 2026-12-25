@@ -29,7 +29,7 @@ const MAX_PASSWORD_BYTES: u64 = 4096
 @derive(Eq, Show)
 pub struct Defaults {
     pub name: str = "bloodpress"
-    pub version: str = "0.1.0"
+    pub version: str = "0.2.1"
     /// Directory of the theme's static assets; empty serves none unless `--theme-dir` is given.
     pub theme_dir: str = ""
     pub theme_prefix: str = bloodpress.web.DEFAULT_THEME_PREFIX
