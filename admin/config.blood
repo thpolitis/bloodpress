@@ -1,6 +1,9 @@
 /// Admin configuration. `handle` uses `Config {}`; the app or tests pass their own to `handle_with`.
 namespace bloodpress.admin
 
+/// The default `Config.max_upload_bytes`: 16 MiB.
+pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 16_777_216
+
 /// When the session cookie carries the `Secure` attribute.
 @derive(Copy, Eq, Show)
 pub enum CookieSecurity {
@@ -26,6 +29,12 @@ pub struct Config {
     pub throttle_window_secs: i64 = 900
     /// Public URL prefix of the uploads directory, used for media thumbnails.
     pub uploads_base: str = "/wp-content/uploads"
+    /// Directory uploads are written to, as `<uploads_dir>/YYYY/MM/<name>`. Empty disables
+    /// uploading.
+    pub uploads_dir: str = ""
+    /// Largest file accepted by an upload, in bytes. Keep it at or below what the public site
+    /// serves (`bloodpress.web.Config.max_static_bytes`), or uploaded files cannot be served.
+    pub max_upload_bytes: u64 = DEFAULT_MAX_UPLOAD_BYTES
     /// Rows per page in admin lists.
     pub page_size: i64 = 20
 }

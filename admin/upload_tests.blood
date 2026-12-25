@@ -1,0 +1,361 @@
+namespace bloodpress.admin
+
+priv const TEST_BOUNDARY: str = "----bpTestBoundary42"
+
+/// The admin config for upload tests: uploads into `dir`, files up to 4 KiB.
+priv fn upload_config(dir: str) -> Config {
+    Config { hash: TEST_HASH, uploads_dir: dir.clone(), max_upload_bytes: 4096 }
+}
+
+/// A multipart upload form body; an empty `csrf` leaves the token out.
+priv fn upload_body(csrf: str, filename: str, data: [u8], alt: str) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    if !csrf.is_empty() {
+        b.push_str("--$TEST_BOUNDARY\r\nContent-Disposition: form-data; name=\"_csrf\"\r\n\r\n$csrf\r\n")
+    }
+    b.push_str("--$TEST_BOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"$filename\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+    b.push_bytes(data)
+    b.push_str("\r\n--$TEST_BOUNDARY\r\nContent-Disposition: form-data; name=\"alt\"\r\n\r\n$alt\r\n--$TEST_BOUNDARY--\r\n")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// A parsed `POST target` carrying `body` as `content_type`.
+priv fn build_upload(target: str, cookie: str, content_type: str, body: [u8]) -> http.Request fails { std.NotFound } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx.push_str("POST $target HTTP/1.1\r\nHost: localhost:8080\r\n")
+    if !cookie.is_empty() { rx.push_str("Cookie: $cookie\r\n") }
+    rx.push_str("Content-Type: $content_type\r\nContent-Length: ")
+    rx.push_u64(body.len())
+    rx.push_str("\r\n\r\n")
+    rx.push_bytes(body)
+    let scan: u64 = 0
+    let parsed: http.Parsed = http.next_request(rx.view_of(), mut scan, 1048576)
+    let .Whole { req: wire } = parsed else { fail std.NotFound {} }
+    http.Request.from_wire(wire, move rx)
+}
+
+priv fn send_upload(cfg: Config, cookie: str, body: [u8]) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.NotFound } {
+    let req: http.Request = build_upload("/bp-admin/media/upload", cookie, "multipart/form-data; boundary=$TEST_BOUNDARY", body)?
+    handle_with_uploads(cfg, req)
+}
+
+priv fn get_with(cfg: Config, target: str, cookie: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.NotFound } {
+    let req: http.Request = build_request("GET", target, cookie, "")?
+    handle_with_uploads(cfg, req)
+}
+
+priv fn attachment_count() -> i64 needs { sql.Db } fails { sql.Error } {
+    bloodpress.core.count_posts(bloodpress.core.PostQuery { kind: "attachment", status: bloodpress.core.ANY_STATUS })?
+}
+
+/// The newest attachment and its `_wp_attached_file`.
+priv fn latest_attachment() -> (bloodpress.core.Post, str) needs { sql.Db } fails { sql.Error, std.NotFound } {
+    let id: i64 = sql"SELECT max(id) FROM posts WHERE kind = 'attachment'".scalar<i64>()?
+    let post: bloodpress.core.Post = bloodpress.core.post(id)? ?? fail std.NotFound {}
+    let file: str = bloodpress.core.post_meta(id, ATTACHED_FILE_META)? ?? ""
+    (post, file)
+}
+
+priv fn file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    std.sys.Fs.read(path) ?? []
+}
+
+test "the upload route is POST-only and the plain handler cannot store files" {
+    assert route_of("/bp-admin/media/upload") == .MediaUpload
+    assert route_of("/bp-admin/media/upload/x") == .Unknown
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-upload")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+            set_test_time()
+            seed_site()?
+            let cfg: Config = upload_config(tmp.path())
+            let cookie: str = login_as("admin", "correct horse")?
+            assert get_with(cfg, "/bp-admin/media/upload", cookie)?.status == 405
+            let token: str = csrf_for("/bp-admin/media", cookie)?
+            assert post("/bp-admin/media/upload", cookie, "_csrf=$token")?.status == 501
+        }
+    }
+}
+
+test "an author uploads an image: file, attachment post, meta and redirect" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-upload")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+            set_test_time()
+            seed_site()?
+            bloodpress.core.set_option("siteurl", "http://example.com/")?
+            let cfg: Config = upload_config(tmp.path())
+            let cookie: str = login_as("autumn", "correct horse")?
+            let page: http.Response = get_with(cfg, "/bp-admin/media", cookie)?
+            assert page.status == 200
+            let html: str = body_of(page)
+            assert find_text(html, "enctype=\"multipart/form-data\"") is .Some(_)
+            assert find_text(html, "action=\"/bp-admin/media/upload\"") is .Some(_)
+            assert find_text(html, "up to 4 KB") is .Some(_)
+            let token: str = input_value(html, CSRF_FIELD)
+            let png: Vec<u8> = tiny_png(3, 2)
+            let answer: http.Response = send_upload(cfg, cookie, upload_body(token, "Καφές.PNG", png, "Ένας καφές"))?
+            assert answer.status == 303
+            assert location_of(answer) == "/bp-admin/media?msg=uploaded"
+            let (post, file) = latest_attachment()?
+            assert file == "2026/12/kafes.png"
+            assert file_bytes("${tmp.path()}/2026/12/kafes.png") == png
+            assert post.kind == "attachment" && post.status == "inherit" && post.mime_type == "image/png"
+            assert post.title == "Καφές" && post.slug == "kafes"
+            assert post.author_id == (bloodpress.core.user_by_login("autumn")? ?? fail std.NotFound {}).id
+            assert post.guid == "http://example.com/wp-content/uploads/2026/12/kafes.png"
+            assert post.published_local == "2026-12-24 14:00:00" && post.published_at == "2026-12-24 12:00:00"
+            assert bloodpress.core.post_meta(post.id, ATTACHMENT_METADATA_META)? == .Some("{\"width\":3,\"height\":2,\"file\":\"2026/12/kafes.png\",\"filesize\":${png.len()},\"sizes\":{}}")
+            assert bloodpress.core.post_meta(post.id, ALT_META)? == .Some("Ένας καφές")
+            let listing: str = body_of(get_with(cfg, "/bp-admin/media?msg=uploaded", cookie)?)
+            assert find_text(listing, "File uploaded.") is .Some(_)
+            assert find_text(listing, "src=\"/wp-content/uploads/2026/12/kafes.png\"") is .Some(_)
+        }
+    }
+}
+
+test "names collide into -1, -2 and are sanitised WordPress-style" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-upload")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+            set_test_time()
+            seed_site()?
+            let cfg: Config = upload_config(tmp.path())
+            let cookie: str = login_as("eddie", "correct horse")?
+            let token: str = csrf_for("/bp-admin/media", cookie)?
+            let gif: Vec<u8> = tiny_gif(4, 4)
+            let expected: Vec<str> = ["2026/12/same.gif", "2026/12/same-1.gif", "2026/12/same-2.gif"]
+            for want in expected {
+                assert send_upload(cfg, cookie, upload_body(token, "Same.GIF", gif, ""))?.status == 303
+                assert latest_attachment()?.1 == want
+            }
+            let (third, _) = latest_attachment()?
+            assert bloodpress.core.post_meta(third.id, ALT_META)? is .None
+            assert send_upload(cfg, cookie, upload_body(token, "..\\\\..\\\\.Evil Name!!.php.GIF", gif, ""))?.status == 303
+            assert latest_attachment()?.1 == "2026/12/evil-name-php.gif"
+            assert send_upload(cfg, cookie, upload_body(token, ".gif", gif, ""))?.status == 303
+            assert latest_attachment()?.1 == "2026/12/unnamed-file.gif"
+            assert attachment_count()? == 5
+            assert !(std.sys.Fs.exists("${tmp.path()}/.gif") ?? true)
+        }
+    }
+}
+
+test "safe file names" {
+    assert safe_file_name("Photo 01.JPG") == .Some(SafeName { stem: "photo-01", ext: "jpg" })
+    assert safe_file_name("C:\\Users\\me\\My Photo.jpeg") == .Some(SafeName { stem: "my-photo", ext: "jpeg" })
+    assert safe_file_name("../../etc/passwd.png") == .Some(SafeName { stem: "passwd", ext: "png" })
+    assert safe_file_name("Ελληνικό αρχείο.pdf") == .Some(SafeName { stem: "elliniko-arxeio", ext: "pdf" })
+    assert safe_file_name("archive.tar.mp3") == .Some(SafeName { stem: "archive-tar", ext: "mp3" })
+    assert safe_file_name("...webp") == .Some(SafeName { stem: "unnamed-file", ext: "webp" })
+    assert safe_file_name("😀.avif") == .Some(SafeName { stem: "unnamed-file", ext: "avif" })
+    let clip_name: SafeName = SafeName { stem: "clip", ext: "mp4" }
+    assert safe_file_name("clip.MP4") == .Some(clip_name.clone())
+    assert clip_name.file() == "clip.mp4" && clip_name.numbered(3) == "clip-3.mp4"
+    let longer: str = ""
+    for _ in 0..20 { longer.push("abcdefghij") }
+    longer.push(".png")
+    let name: SafeName = safe_file_name(longer) ?? SafeName { stem: "", ext: "" }
+    assert name.stem.len() == MAX_FILE_STEM_BYTES && name.ext == "png"
+    assert safe_file_name("drawing.svg") is .None
+    assert safe_file_name("page.html") is .None
+    assert safe_file_name("page.htm") is .None
+    assert safe_file_name("shell.php") is .None
+    assert safe_file_name("noextension") is .None
+    assert safe_file_name("trailing.jpg.") is .None
+    assert safe_file_name("") is .None
+    assert upload_mime("jpeg") == .Some("image/jpeg") && upload_mime("svg") is .None
+}
+
+test "oversized uploads are refused with 413 and write nothing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-upload")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+            set_test_time()
+            seed_site()?
+            let cfg: Config = upload_config(tmp.path())
+            let cookie: str = login_as("admin", "correct horse")?
+            let token: str = csrf_for("/bp-admin/media", cookie)?
+            let big: Vec<u8> = tiny_png(10, 10)
+            for _ in 0..5000 { big.push(0) }
+            let refused: http.Response = send_upload(cfg, cookie, upload_body(token, "big.png", big, ""))?
+            assert refused.status == 413
+            assert find_text(body_of(refused), "The file is larger than the 4 KB upload limit.") is .Some(_)
+            // a body beyond the whole-request limit is refused before parsing
+            let huge: Vec<u8> = []
+            for _ in 0..(4096 + MULTIPART_OVERHEAD_BYTES + 1) { huge.push(0) }
+            assert send_upload(cfg, cookie, huge)?.status == 413
+            assert attachment_count()? == 0
+            assert !(std.sys.Fs.exists("${tmp.path()}/2026") ?? true)
+        }
+    }
+}
+
+test "wrong extensions and mismatched content are refused with 415" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-upload")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+            set_test_time()
+            seed_site()?
+            let cfg: Config = upload_config(tmp.path())
+            let cookie: str = login_as("admin", "correct horse")?
+            let token: str = csrf_for("/bp-admin/media", cookie)?
+            let svg: Vec<u8> = std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"alert(1)\"/>")
+            let html: Vec<u8> = std.bytes.of_str("<!doctype html><script>alert(1)</script>")
+            let type_refused: http.Response = send_upload(cfg, cookie, upload_body(token, "logo.svg", svg, ""))?
+            assert type_refused.status == 415
+            assert find_text(body_of(type_refused), "Only JPEG, PNG, GIF, WebP, AVIF, PDF, MP4 and MP3 files can be uploaded.") is .Some(_)
+            assert send_upload(cfg, cookie, upload_body(token, "page.html", html, ""))?.status == 415
+            assert send_upload(cfg, cookie, upload_body(token, "notes.txt", html, ""))?.status == 415
+            let disguised: http.Response = send_upload(cfg, cookie, upload_body(token, "logo.png", svg, ""))?
+            assert disguised.status == 415
+            assert find_text(body_of(disguised), "not a valid .png file") is .Some(_)
+            assert send_upload(cfg, cookie, upload_body(token, "photo.jpg", tiny_png(2, 2), ""))?.status == 415
+            assert send_upload(cfg, cookie, upload_body(token, "doc.pdf", html, ""))?.status == 415
+            assert attachment_count()? == 0
+            // a PDF with a real signature is accepted and has no dimensions
+            assert send_upload(cfg, cookie, upload_body(token, "Report.PDF", std.bytes.of_str("%PDF-1.7\n%%EOF"), ""))?.status == 303
+            let (pdf, file) = latest_attachment()?
+            assert pdf.mime_type == "application/pdf" && file == "2026/12/report.pdf"
+            assert bloodpress.core.post_meta(pdf.id, ATTACHMENT_METADATA_META)? == .Some("{\"file\":\"2026/12/report.pdf\",\"filesize\":14,\"sizes\":{}}")
+        }
+    }
+}
+
+test "uploads need the CSRF token, a session and an upload-capable role" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-upload")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+            set_test_time()
+            seed_site()?
+            let cfg: Config = upload_config(tmp.path())
+            let png: Vec<u8> = tiny_png(2, 2)
+            let cookie: str = login_as("admin", "correct horse")?
+            let token: str = csrf_for("/bp-admin/media", cookie)?
+            assert send_upload(cfg, cookie, upload_body("", "a.png", png, ""))?.status == 403
+            assert send_upload(cfg, cookie, upload_body("deadbeef", "a.png", png, ""))?.status == 403
+            let other: str = login_as("eddie", "correct horse")?
+            let other_token: str = csrf_for("/bp-admin/media", other)?
+            assert send_upload(cfg, cookie, upload_body(other_token, "a.png", png, ""))?.status == 403
+            assert send_upload(cfg, "", upload_body(token, "a.png", png, ""))?.status == 403
+            let subscriber: bloodpress.core.User = bloodpress.core.user_by_login("subby")? ?? fail std.NotFound {}
+            let sub_session: str = start_session(subscriber.id, test_config())?
+            let sub_cookie: str = "$SESSION_COOKIE=$sub_session"
+            assert send_upload(cfg, sub_cookie, upload_body(csrf_token(sub_session), "a.png", png, ""))?.status == 403
+            assert attachment_count()? == 0
+            assert !(std.sys.Fs.exists("${tmp.path()}/2026") ?? true)
+        }
+    }
+}
+
+test "malformed or empty forms are refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-upload")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+            set_test_time()
+            seed_site()?
+            let cfg: Config = upload_config(tmp.path())
+            let cookie: str = login_as("admin", "correct horse")?
+            let token: str = csrf_for("/bp-admin/media", cookie)?
+            let urlencoded: http.Request = build_upload("/bp-admin/media/upload", cookie, "application/x-www-form-urlencoded", std.bytes.of_str("_csrf=$token"))?
+            let wrong_type: http.Response = handle_with_uploads(cfg, urlencoded)
+            assert wrong_type.status == 400
+            assert find_text(body_of(wrong_type), "must be sent as a multipart form") is .Some(_)
+            let full: Vec<u8> = upload_body(token, "a.png", tiny_png(2, 2), "")
+            assert send_upload(cfg, cookie, full.view_of()[0..full.len() - 10].to_vec())?.status == 400
+            let blank: http.Response = send_upload(cfg, cookie, upload_body(token, "", [], ""))?
+            assert blank.status == 422
+            assert find_text(body_of(blank), "Choose a file to upload.") is .Some(_)
+            assert attachment_count()? == 0
+        }
+    }
+}
+
+test "with no uploads directory the form is replaced by a note and POSTs are refused" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+            set_test_time()
+            seed_site()?
+            let cfg: Config = Config { hash: TEST_HASH }
+            let cookie: str = login_as("admin", "correct horse")?
+            let html: str = body_of(get_with(cfg, "/bp-admin/media", cookie)?)
+            assert find_text(html, "Uploads are disabled") is .Some(_)
+            assert find_text(html, "multipart/form-data") is .None
+            let token: str = input_value(html, CSRF_FIELD)
+            let refused: http.Response = send_upload(cfg, cookie, upload_body(token, "a.png", tiny_png(2, 2), ""))?
+            assert refused.status == 503
+            assert find_text(body_of(refused), "--uploads DIR") is .Some(_)
+            assert attachment_count()? == 0
+        }
+    }
+}
+
+test "a month folder that is a symlink is never written through" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-upload")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let uploads: str = "${tmp.path()}/uploads"
+        let outside: str = "${tmp.path()}/outside"
+        std.sys.Fs.make_dir_all(uploads)?
+        std.sys.Fs.make_dir_all("$outside/12")?
+        std.sys.Fs.symlink(outside, "$uploads/2026")?
+        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+            set_test_time()
+            seed_site()?
+            let cfg: Config = upload_config(uploads)
+            let cookie: str = login_as("admin", "correct horse")?
+            let token: str = csrf_for("/bp-admin/media", cookie)?
+            let refused: http.Response = send_upload(cfg, cookie, upload_body(token, "a.png", tiny_png(2, 2), ""))?
+            assert refused.status == 500
+            assert find_text(body_of(refused), "is a link or not a folder") is .Some(_)
+            assert std.sys.Fs.list("$outside/12")?.is_empty()
+            assert attachment_count()? == 0
+        }
+    }
+}
+
+test "image uploads record each format's dimensions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-upload")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+            set_test_time()
+            seed_site()?
+            let cfg: Config = upload_config(tmp.path())
+            let cookie: str = login_as("admin", "correct horse")?
+            let token: str = csrf_for("/bp-admin/media", cookie)?
+            let cases: Vec<(str, Vec<u8>, str)> = [
+                ("p.png", tiny_png(11, 12), "\"width\":11,\"height\":12,"),
+                ("j.jpg", tiny_jpeg(13, 14, 0xC0), "\"width\":13,\"height\":14,"),
+                ("g.gif", tiny_gif(15, 16), "\"width\":15,\"height\":16,"),
+                ("w.webp", tiny_webp("VP8X", [0u8, 0, 0, 0, 16, 0, 0, 17, 0, 0]), "\"width\":17,\"height\":18,"),
+                ("a.avif", ftyp_box("avif", ["mif1"]), "{\"file\":"),
+            ]
+            for c in cases {
+                assert send_upload(cfg, cookie, upload_body(token, c.0, c.1, ""))?.status == 303
+                let (post, _) = latest_attachment()?
+                let meta: str = bloodpress.core.post_meta(post.id, ATTACHMENT_METADATA_META)? ?? ""
+                assert find_text(meta, c.2) is .Some(_)
+            }
+        }
+    }
+}
+
+test "sizes and body limits" {
+    assert format_size(16_777_216) == "16 MB"
+    assert format_size(1_572_864) == "1.5 MB"
+    assert format_size(4096) == "4 KB"
+    assert format_size(1000) == "1000 bytes"
+    assert upload_body_limit(4096) == 4096 + MULTIPART_OVERHEAD_BYTES
+    assert upload_body_limit(std.u64.MAX) == std.u64.MAX
+    let limits: MultipartLimits = upload_limits(Config { max_upload_bytes: 100 })
+    assert limits.max_file_bytes == 100 && limits.max_total_bytes == 100 + MULTIPART_OVERHEAD_BYTES
+    assert attachment_metadata("2026/12/a.jpg", .Some(ImageSize { width: 1, height: 2 }), 3) == "{\"width\":1,\"height\":2,\"file\":\"2026/12/a.jpg\",\"filesize\":3,\"sizes\":{}}"
+}

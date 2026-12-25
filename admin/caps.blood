@@ -19,6 +19,8 @@ pub enum Cap {
     EditPages
     ManageTerms
     ViewMedia
+    /// Add files to the media library.
+    UploadFiles
     ManageUsers
     ManageSettings
 }
@@ -47,7 +49,7 @@ pub fn can(role: Role, cap: Cap) -> bool {
     match role {
         .Administrator => true,
         .Editor => !(cap is .ManageUsers | .ManageSettings),
-        .Author => cap is .AccessAdmin | .EditPosts | .ViewMedia,
+        .Author => cap is .AccessAdmin | .EditPosts | .ViewMedia | .UploadFiles,
         .NoAccess => false,
     }
 }

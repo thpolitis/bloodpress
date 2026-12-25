@@ -26,6 +26,7 @@ pub enum Route {
     UserPassword { id: i64 }
     Settings
     Media
+    MediaUpload
     Unknown
 }
 
@@ -79,6 +80,7 @@ pub fn route_of(path: str) -> Route {
         if head == "users" { return .UserNew }
         return .Unknown
     }
+    if n == 2 && head == "media" && segments[1] == "upload" { return .MediaUpload }
     let .Some(id) = parse_id(segments[1]) else { return .Unknown }
     if n == 2 {
         return match head {
@@ -168,6 +170,7 @@ priv fn post_route(cfg: Config, req: http.Request, auth: Auth, route: Route, f: 
         .UserEdit { id } => user_update(auth, id, f)?,
         .UserPassword { id } => user_password(cfg, auth, id, f)?,
         .Settings => settings_save(auth, f)?,
+        .MediaUpload => message_page(501, "Uploads unavailable", "This admin was started without file access, so it cannot store uploads."),
         _ => with_security_headers(http.Response.wrong_method("GET, HEAD")),
     }
 }
