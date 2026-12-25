@@ -21,6 +21,7 @@ pub fn main() -> u8 {
                         bloodpress.core.ContentEvents.Base,
                         bloodpress.core.PageCache.Off,
                         bloodpress.core.SearchEngine.Fts,
+                        bloodpress.core.ResponseFilter.Base,
                         bloodpress.theme.default.DefaultTheme,
                     } {
                         bloodpress.server.serve(defaults, opts)

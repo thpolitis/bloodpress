@@ -1,0 +1,199 @@
+namespace bloodpress.server
+
+/// A debug toolbar: for administrators it injects a bar before `</body>`; for everyone it adds
+/// `X-Filtered` describing the response, plus headers the server must drop.
+priv layer ToolbarFilter: bloodpress.core.ResponseFilter needs { bloodpress.core.ResponseFilter } {
+    fn filter(info: bloodpress.core.ResponseInfo, body: str) -> bloodpress.core.FilteredBody fails { sql.Error } {
+        let base = bloodpress.core.ResponseFilter.filter(info, body)?
+        let out: str = if info.viewer_is_admin { base.body.replace("</body>", "<div id=\"bp-toolbar\">viewer ${info.viewer_id}</div></body>") } else { base.body.clone() }
+        let headers: Vec<(str, str)> = base.headers.clone()
+        headers.push(("X-Filtered", "${info.method} ${info.path}?${info.raw_query} ${info.status} ${info.content_type} hit=${info.cache_hit} viewer=${info.viewer_id} admin=${info.viewer_is_admin}"))
+        headers.push(("X-Timed", if info.elapsed_ns > 0 { "yes" } else { "no" }))
+        headers.push(("Content-Type", "text/evil"))
+        headers.push(("Set-Cookie", "bp_session=forged; Path=/"))
+        headers.push(("X-Split", "a\r\nSet-Cookie: evil=1"))
+        headers.push(("X-BP-Cache", "forged"))
+        bloodpress.core.FilteredBody { headers, body: out }
+    }
+}
+
+/// A filter that fails on every response.
+priv layer FailingFilter: bloodpress.core.ResponseFilter {
+    fn filter(info: bloodpress.core.ResponseInfo, body: str) -> bloodpress.core.FilteredBody fails { sql.Error } {
+        fail sql.Error.Usage
+    }
+}
+
+/// Appends every log message to `lines`.
+priv layer LinesLog(lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.Log {
+    fn enabled(level: std.log.Level, _target: str) -> bool {
+        true
+    }
+
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        std.sync.Shared.with_mutex(lines, { mut all => all.push(msg.clone()) })
+    }
+
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+/// Creates a user with `role` and a live admin session; returns the user's ID and the `Cookie`
+/// header for the session.
+priv fn signed_in(login: str, role: str) -> (i64, str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, bloodpress.admin.NoEntropy } {
+    let id: i64 = bloodpress.core.save_user(bloodpress.core.User { login: login.clone(), slug: login.clone(), display_name: login.clone(), role: role.clone() })?
+    let token: str = bloodpress.admin.start_session(id, bloodpress.admin.Config {})?
+    (id, "Cookie: ${bloodpress.admin.SESSION_COOKIE}=$token")
+}
+
+test "the filter rewrites the body and adds only the headers plugins may send" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        seed_cached_site()?
+        provide {
+            bloodpress.core.Theme.Plain,
+            bloodpress.core.Redirects.Base,
+            bloodpress.core.Routes.Base,
+            CountedRoutes,
+            bloodpress.core.AdminPages.Base,
+            bloodpress.core.ContentEvents.Base,
+            bloodpress.core.PageCache.Off,
+            bloodpress.core.SearchEngine.Fts,
+            bloodpress.core.ResponseFilter.Base,
+            ToolbarFilter,
+            bloodpress.web.Settings.Fixed(move cached_site_config()),
+            std.Log.Null,
+            Server(move open_admin()),
+        } {
+            let r = http.call(.Get, "/counter?x=1")
+            assert app_body(r) == "GET /counter run 1"
+            assert r.header("X-Filtered") == .Some("GET /counter?x=1 200 text/plain; charset=utf-8 hit=false viewer=0 admin=false")
+            assert r.header("X-Timed") == .Some("yes")
+            assert r.content_type == "text/plain; charset=utf-8"
+            assert r.header("Set-Cookie") is .None
+            assert r.header("X-Split") is .None
+            assert r.header(CACHE_HEADER) is .None
+            let missing = http.call(.Head, "/nothing-here/")
+            assert missing.status == 404
+            assert missing.header("X-Filtered") == .Some("HEAD /nothing-here/? 404 text/html; charset=utf-8 hit=false viewer=0 admin=false")
+            let posted = http.call(.Post, "/counter", "", "a=b")
+            assert posted.header("X-Filtered") == .Some("POST /counter? 200 text/plain; charset=utf-8 hit=false viewer=0 admin=false")
+            let asset = http.call(.Get, "/theme/style.css")
+            assert asset.status == 404 && asset.header("X-Filtered") is .None
+            let admin = http.call(.Get, "${bloodpress.admin.PREFIX}/login")
+            assert admin.header("X-Filtered") is .None
+        }
+    }
+}
+
+test "the filter sees hits and misses alike and never reaches the cache" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        seed_cached_site()?
+        let (admin_id, cookie) = signed_in("boss", "administrator")?
+        provide {
+            bloodpress.core.Theme.Plain,
+            bloodpress.core.Redirects.Base,
+            bloodpress.core.Routes.Base,
+            bloodpress.core.AdminPages.Base,
+            bloodpress.core.ContentEvents.Base,
+            MemoryCache,
+            bloodpress.core.SearchEngine.Fts,
+            bloodpress.core.ResponseFilter.Base,
+            ToolbarFilter,
+            bloodpress.web.Settings.Fixed(move cached_site_config()),
+            std.Log.Null,
+            Server(move open_admin()),
+        } {
+            let miss = http.call(.Get, "/")
+            assert cache_state(miss) == "miss"
+            assert miss.header("X-Filtered") == .Some("GET /? 200 text/html; charset=utf-8 hit=false viewer=0 admin=false")
+            let hit = http.call(.Get, "/")
+            assert cache_state(hit) == "hit"
+            assert hit.header("X-Filtered") == .Some("GET /? 200 text/html; charset=utf-8 hit=true viewer=0 admin=false")
+            assert app_body(hit) == app_body(miss)
+            assert !app_body(hit).contains("bp-toolbar")
+
+            let admin = http.call(.Get, "/", cookie)
+            assert cache_state(admin) == "bypass"
+            assert app_body(admin).contains("<div id=\"bp-toolbar\">viewer $admin_id</div></body>")
+            assert admin.header("X-Filtered") == .Some("GET /? 200 text/html; charset=utf-8 hit=false viewer=$admin_id admin=true")
+
+            let .Some(stored) = bloodpress.core.PageCache.get("localhost/") else {
+                assert false
+                return
+            }
+            assert !stored.body.contains("bp-toolbar")
+            for header in stored.headers { assert header.0 != "X-Filtered" && header.0 != "X-Timed" && header.0 != CACHE_HEADER }
+            let again = http.call(.Get, "/")
+            assert cache_state(again) == "hit" && !app_body(again).contains("bp-toolbar")
+        }
+    }
+}
+
+test "the viewer is the session's user, never a forged or expired cookie" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        seed_cached_site()?
+        let (editor_id, editor) = signed_in("ed", "editor")?
+        let (_, subscriber) = signed_in("sub", "subscriber")?
+        let (gone_id, gone) = signed_in("gone", "author")?
+        bloodpress.admin.end_user_sessions(gone_id)?
+        provide {
+            bloodpress.core.Theme.Plain,
+            bloodpress.core.Redirects.Base,
+            bloodpress.core.Routes.Base,
+            bloodpress.core.AdminPages.Base,
+            bloodpress.core.ContentEvents.Base,
+            bloodpress.core.PageCache.Off,
+            bloodpress.core.SearchEngine.Fts,
+            bloodpress.core.ResponseFilter.Base,
+            ToolbarFilter,
+            bloodpress.web.Settings.Fixed(move cached_site_config()),
+            std.Log.Null,
+            Server(move open_admin()),
+        } {
+            let as_editor = http.call(.Get, "/", editor)
+            assert as_editor.header("X-Filtered") == .Some("GET /? 200 text/html; charset=utf-8 hit=false viewer=$editor_id admin=false")
+            assert !app_body(as_editor).contains("bp-toolbar")
+            assert http.call(.Get, "/", subscriber).header("X-Filtered") == .Some("GET /? 200 text/html; charset=utf-8 hit=false viewer=0 admin=false")
+            assert http.call(.Get, "/", gone).header("X-Filtered") == .Some("GET /? 200 text/html; charset=utf-8 hit=false viewer=0 admin=false")
+            let forged = "Cookie: ${bloodpress.admin.SESSION_COOKIE}=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            assert http.call(.Get, "/", forged).header("X-Filtered") == .Some("GET /? 200 text/html; charset=utf-8 hit=false viewer=0 admin=false")
+            assert http.call(.Get, "/", "Cookie: ${bloodpress.admin.SESSION_COOKIE}=<script>").header("X-Filtered") == .Some("GET /? 200 text/html; charset=utf-8 hit=false viewer=0 admin=false")
+        }
+    }
+}
+
+test "a failing filter is logged and the response goes out unfiltered" {
+    let lines = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move lines)
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        seed_cached_site()?
+        provide {
+            bloodpress.core.Theme.Plain,
+            bloodpress.core.Redirects.Base,
+            bloodpress.core.Routes.Base,
+            CountedRoutes,
+            bloodpress.core.AdminPages.Base,
+            bloodpress.core.ContentEvents.Base,
+            MemoryCache,
+            bloodpress.core.SearchEngine.Fts,
+            FailingFilter,
+            bloodpress.web.Settings.Fixed(move cached_site_config()),
+            LinesLog(lines),
+            Server(move open_admin()),
+        } {
+            let r = http.call(.Get, "/counter")
+            assert r.status == 200 && app_body(r) == "GET /counter run 1"
+            assert cache_state(r) == "miss"
+            let hit = http.call(.Get, "/counter")
+            assert cache_state(hit) == "hit" && app_body(hit) == "GET /counter run 1"
+        }
+    }
+    let logged: Vec<str> = std.sync.Shared.with_mutex(lines, { mut all => all.clone() })
+    assert logged.len() == 2
+    assert logged[0] == "bloodpress.server: the response filter failed on /counter: ${std.text.show(sql.Error.Usage)}"
+}

@@ -1,7 +1,8 @@
-/// The public site behind the page cache: requests the cache rules allow are answered from
-/// `bloodpress.core.PageCache` when it holds them, and storable answers are put there after the
-/// site rendered them. Static files (theme assets, uploads) bypass the cache; they are files on
-/// disk already.
+/// The public site behind the page cache and the response filter. Requests the cache rules allow
+/// are answered from `bloodpress.core.PageCache` when it holds them, and storable answers are put
+/// there after the site rendered them. Every response with a text body then goes through
+/// `bloodpress.core.ResponseFilter`, cache hit or miss, so nothing a filter adds is ever cached.
+/// Static files (theme assets, uploads) bypass both: they are files on disk already.
 namespace bloodpress.server
 
 /// The response header telling a cache hit (`hit`) from a looked-up miss (`miss`) and a request
@@ -11,8 +12,47 @@ pub const CACHE_HEADER: str = "X-BP-Cache"
 /// The longest `Host` header used in a cache key; longer ones bypass the cache.
 priv const MAX_CACHE_HOST_BYTES: u64 = 255
 
-/// Answers a public (non-admin) request through the page cache.
+/// How a request met the page cache.
+@derive(Copy, Eq, Show)
+priv enum CacheState {
+    /// The cache is disabled.
+    Off
+    /// The cache rules kept the request away from it.
+    Bypass
+    Miss
+    Hit
+}
+
+/// Answers a public (non-admin) request through the page cache and the response filter.
 pub fn public_response(req: http.Request) -> http.Response needs {
+    sql.Db,
+    bloodpress.core.Theme,
+    bloodpress.core.Redirects,
+    bloodpress.core.Routes,
+    bloodpress.core.PageCache,
+    bloodpress.core.SearchEngine,
+    bloodpress.core.ResponseFilter,
+    bloodpress.web.Settings,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.Log,
+} {
+    let started: u64 = std.sys.Clock.now()
+    if is_static_request(req) { return bloodpress.web.handle(req) }
+    let state: CacheState = .Off
+    let answer: http.Response = through_cache(req, mut state)
+    let filtered: http.Response = filtered_response(move answer, req, started, state is .Hit)
+    match state {
+        .Off => filtered,
+        .Bypass => filtered.with_header(CACHE_HEADER, "bypass"),
+        .Miss => filtered.with_header(CACHE_HEADER, "miss"),
+        .Hit => filtered.with_header(CACHE_HEADER, "hit"),
+    }
+}
+
+/// The answer to `req` from the page cache or the site, storing a storable `GET` answer; sets
+/// `state` to how the request met the cache.
+priv fn through_cache(req: http.Request, mut state: CacheState) -> http.Response needs {
     sql.Db,
     bloodpress.core.Theme,
     bloodpress.core.Redirects,
@@ -23,14 +63,83 @@ pub fn public_response(req: http.Request) -> http.Response needs {
     std.sys.Fs,
     std.Log,
 } {
-    if !bloodpress.core.PageCache.enabled() || is_static_request(req) { return bloodpress.web.handle(req) }
-    let .Some(key) = cache_key(req) else { return marked(bloodpress.web.handle(req), "bypass") }
-    if bloodpress.core.PageCache.get(key) is .Some(page) { return marked(cached_response(page), "hit") }
+    if !bloodpress.core.PageCache.enabled() { return bloodpress.web.handle(req) }
+    let .Some(key) = cache_key(req) else {
+        state = .Bypass
+        return bloodpress.web.handle(req)
+    }
+    if bloodpress.core.PageCache.get(key) is .Some(page) {
+        state = .Hit
+        return cached_response(page)
+    }
+    state = .Miss
     let answer: http.Response = bloodpress.web.handle(req)
     if req.method() is .Get {
         if storable_page(answer) is .Some(page) { bloodpress.core.PageCache.put(key, page) }
     }
-    marked(move answer, "miss")
+    answer
+}
+
+/// `answer` after `bloodpress.core.ResponseFilter`: its body replaced by the filter's, and the
+/// filter's headers added where `bloodpress.web.allowed_plugin_header` allows them (`CACHE_HEADER`
+/// belongs to the server and is dropped). A body that is not text is sent unfiltered, and so is
+/// everything when the filter fails (the failure is logged).
+priv fn filtered_response(move answer: http.Response, req: http.Request, started: u64, cache_hit: bool) -> http.Response
+    needs { sql.Db, bloodpress.core.ResponseFilter, bloodpress.web.Settings, std.sys.Clock, std.Log }
+{
+    let body: str = match answer.body {
+        .Text(text) => text.clone(),
+        .Empty => "",
+        _ => return answer,
+    }
+    let viewer: Viewer = viewer_of(req)
+    let now: u64 = std.sys.Clock.now()
+    let info: bloodpress.core.ResponseInfo = bloodpress.core.ResponseInfo {
+        method: http.method_name(req.method()),
+        path: (try std.bytes.to_str(req.path())).ok() ?? "",
+        raw_query: (try std.bytes.to_str(req.query())).ok() ?? "",
+        status: answer.status,
+        content_type: answer.content_type.clone(),
+        elapsed_ns: if now > started { now - started } else { 0 },
+        cache_hit,
+        viewer_id: viewer.id,
+        viewer_is_admin: viewer.is_admin,
+    }
+    let result: bloodpress.core.FilteredBody = bloodpress.core.ResponseFilter.filter(info, body) catch {
+        e => {
+            std.Log.error("bloodpress.server: the response filter failed on ${info.path}: ${std.text.show(e)}")
+            return answer
+        },
+    }
+    let cfg: bloodpress.web.Config = bloodpress.web.Settings.config()
+    let filtered_body: str = std.mem.replace(mut result.body, "")
+    let out: http.Response = http.Response { status: answer.status, content_type: std.mem.replace(mut answer.content_type, ""), headers: std.mem.replace(mut answer.headers, ""), body: .Text(filtered_body) }
+    for header in result.headers {
+        if header.0.eq_ignore_ascii_case(CACHE_HEADER) || !bloodpress.web.allowed_plugin_header(header.0, header.1, cfg) { continue }
+        out = out.with_added_header(header.0, header.1)
+    }
+    out
+}
+
+/// Who is looking at a public page.
+@derive(Copy, Eq, Show)
+priv struct Viewer {
+    /// The signed-in user's ID, or 0.
+    priv id: i64
+    priv is_admin: bool
+}
+
+/// The user behind `req`'s admin session cookie, by the admin's own session check (a live session
+/// of a user who still has admin access); nobody (ID 0) without one or when the lookup fails.
+priv fn viewer_of(req: http.Request) -> Viewer needs { sql.Db, std.sys.Clock, std.Log } {
+    let auth: Option<bloodpress.admin.Auth> = bloodpress.admin.current_auth(req) catch {
+        e => {
+            std.Log.error("bloodpress.server: the session lookup failed: ${std.text.show(e)}")
+            .None
+        },
+    }
+    let .Some(signed_in) = auth else { return Viewer { id: 0, is_admin: false } }
+    Viewer { id: signed_in.user.id, is_admin: bloodpress.admin.role_of(signed_in.user) is .Administrator }
 }
 
 /// Whether a static mount (theme assets, uploads) owns `req`'s path.
@@ -103,9 +212,4 @@ priv fn header_pairs(lines: str) -> Vec<(str, str)> {
         out.push((name, line[colon + 1..].trim()))
     }
     out
-}
-
-/// `answer` carrying `CACHE_HEADER: state`.
-priv fn marked(move answer: http.Response, state: str) -> http.Response {
-    answer.with_header(CACHE_HEADER, state)
 }
