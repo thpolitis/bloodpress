@@ -200,3 +200,41 @@ test "the admin knows where generated media live" {
     assert admin_config(bloodpress.web.Config {}, false).media_dir == ""
     assert admin_config(bloodpress.web.Config {}, false).media_base == "/media-out"
 }
+
+test "sites read the uploads and media directories serve resolves, defaults applied" {
+    provide { std.sys.Host } {
+        let defaults = Defaults { uploads_dir: "/srv/default-uploads", media_dir: "/srv/default-media" }
+        let .Some(plain) = parse_serve(["serve", "--db", "site.sqlite"]) else {
+            assert false
+            return
+        }
+        assert plain.uploads_dir(defaults) == "/srv/default-uploads"
+        assert plain.media_dir(defaults) == "/srv/default-media"
+        assert plain.uploads_dir(Defaults {}) == "" && plain.media_dir(Defaults {}) == ""
+        let .Some(flagged) = parse_serve(["serve", "--db", "site.sqlite", "--uploads", "rel/uploads", "--media-dir", "/srv/media"]) else {
+            assert false
+            return
+        }
+        let uploads: str = flagged.uploads_dir(defaults)
+        assert std.path.is_abs(uploads) && uploads.ends_with("/rel/uploads")
+        assert flagged.media_dir(defaults) == "/srv/media"
+        let site = site_config(defaults, flagged)
+        assert site.uploads_dir == uploads
+        assert site.media_dir == "/srv/media"
+        assert site_config(defaults, plain).uploads_dir == "/srv/default-uploads"
+    }
+}
+
+test "uploads are read-only when the flag or the defaults say so" {
+    let .Some(plain) = parse_serve(["serve", "--db", "site.sqlite"]) else {
+        assert false
+        return
+    }
+    assert !plain.uploads_read_only(Defaults {})
+    assert plain.uploads_read_only(Defaults { uploads_read_only: true })
+    let .Some(flagged) = parse_serve(["serve", "--db", "site.sqlite", "--uploads-read-only"]) else {
+        assert false
+        return
+    }
+    assert flagged.uploads_read_only(Defaults {})
+}

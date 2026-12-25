@@ -14,6 +14,10 @@
 ///     } catch { err => bloodpress.server.database_failed(defaults, opts.db, std.text.show(err)) },
 /// }
 /// ```
+///
+/// A layer that needs the served directories, such as a media plugin, reads them from `opts` as
+/// `serve` resolves them, defaults applied and made absolute: `opts.uploads_dir(defaults)`,
+/// `opts.media_dir(defaults)` (empty when off) and `opts.uploads_read_only(defaults)`.
 namespace bloodpress.server
 
 /// Read-only WAL connections answering page queries next to the single writer.
@@ -159,27 +163,49 @@ pub fn serve(defaults: Defaults, opts: ServeArgs) -> u8 needs {
         std.sys.Stdio.eprintln("$name: --host must be an IPv4 address such as 127.0.0.1, got ${opts.host}")
         return 2
     }
-    let cfg = bloodpress.web.Config {
-        site_url: opts.site_url.clone() ?? "http://${opts.host}:${opts.port}",
-        theme_dir: opts.theme_dir.clone() ?? defaults.theme_dir.clone(),
-        theme_prefix: defaults.theme_prefix.clone(),
-        uploads_dir: absolute_dir(opts.uploads.clone() ?? defaults.uploads_dir.clone()),
-        uploads_prefix: defaults.uploads_prefix.clone(),
-        media_dir: absolute_dir(opts.media_dir.clone() ?? defaults.media_dir.clone()),
-        media_prefix: defaults.media_prefix.clone(),
-        admin_prefix: bloodpress.admin.PREFIX,
-        language: defaults.language.clone(),
-    }
+    let cfg = site_config(defaults, opts)
     warn_missing_dir(name, "--theme-dir", cfg.theme_dir)
     warn_missing_dir(name, "--uploads", cfg.uploads_dir)
     if !cfg.media_dir.is_empty() { warn_missing_dir(name, "--media-dir", cfg.media_dir) }
-    let admin = admin_config(cfg, opts.uploads_read_only || defaults.uploads_read_only)
+    let admin = admin_config(cfg, opts.uploads_read_only(defaults))
     let max_body: u64 = request_body_limit(admin)
     let listen_url = "http://${opts.host}:${opts.port}"
     let migrated = try { bloodpress.core.migrate()? } catch { err => return database_failed(defaults, opts.db, std.text.show(err)) }
     let _ = migrated
     provide { bloodpress.web.Settings.Fixed(move cfg), StderrLog, Server(move admin) } {
         listen(addr, opts.port, max_body, "$name: serving ${opts.db} at $listen_url (admin at $listen_url${bloodpress.admin.PREFIX}/)")
+    }
+}
+
+/// The uploads directory `serve` uses: `--uploads`, else `defaults.uploads_dir`, resolved to an
+/// absolute path; empty when neither names one.
+pub fn ServeArgs.uploads_dir(opts: ServeArgs, defaults: Defaults) -> str needs { std.sys.Fs } {
+    absolute_dir(opts.uploads.clone() ?? defaults.uploads_dir.clone())
+}
+
+/// The plugin-generated media directory `serve` uses: `--media-dir`, else `defaults.media_dir`,
+/// resolved to an absolute path; empty when neither names one.
+pub fn ServeArgs.media_dir(opts: ServeArgs, defaults: Defaults) -> str needs { std.sys.Fs } {
+    absolute_dir(opts.media_dir.clone() ?? defaults.media_dir.clone())
+}
+
+/// Whether `serve` refuses admin uploads: `--uploads-read-only` or `defaults.uploads_read_only`.
+pub fn ServeArgs.uploads_read_only(opts: ServeArgs, defaults: Defaults) -> bool {
+    opts.uploads_read_only || defaults.uploads_read_only
+}
+
+/// The public site settings `serve` runs with.
+priv fn site_config(defaults: Defaults, opts: ServeArgs) -> bloodpress.web.Config needs { std.sys.Fs } {
+    bloodpress.web.Config {
+        site_url: opts.site_url.clone() ?? "http://${opts.host}:${opts.port}",
+        theme_dir: opts.theme_dir.clone() ?? defaults.theme_dir.clone(),
+        theme_prefix: defaults.theme_prefix.clone(),
+        uploads_dir: opts.uploads_dir(defaults),
+        uploads_prefix: defaults.uploads_prefix.clone(),
+        media_dir: opts.media_dir(defaults),
+        media_prefix: defaults.media_prefix.clone(),
+        admin_prefix: bloodpress.admin.PREFIX,
+        language: defaults.language.clone(),
     }
 }
 
