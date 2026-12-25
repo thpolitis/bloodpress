@@ -1,0 +1,9 @@
+namespace bloodpress.core
+
+test "ResponseFilter.Base sends the body unchanged and adds no headers" {
+    provide { ResponseFilter.Base } {
+        let info: ResponseInfo = ResponseInfo { method: "GET", path: "/", status: 200, content_type: "text/html; charset=utf-8", viewer_id: 1, viewer_is_admin: true }
+        assert ResponseFilter.filter(info, "<p>καφές</p>")? == FilteredBody { body: "<p>καφές</p>" }
+        assert ResponseFilter.filter(info, "")? == FilteredBody {}
+    }
+}

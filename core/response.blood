@@ -1,0 +1,48 @@
+/// The last step of every public page: `ResponseFilter` sees the finished response (rendered or
+/// from the page cache) and may rewrite its body and add headers, for debug toolbars, timing
+/// headers or late markup. The server calls it after caching, so what a filter adds never reaches
+/// the cache and can depend on who is looking.
+namespace bloodpress.core
+
+/// What the server knows about a public response it is about to send.
+@derive(Eq, Show)
+pub struct ResponseInfo {
+    /// `GET`, `HEAD`, `POST`, ...
+    pub method: str
+    /// The raw request path, starting with `/` (empty when it is not UTF-8).
+    pub path: str
+    /// The raw query string without `?`.
+    pub raw_query: str = ""
+    pub status: u16
+    /// The response's `Content-Type` (`text/html; charset=utf-8` for theme pages).
+    pub content_type: str = ""
+    /// Nanoseconds from the server taking the request to this call, on the monotonic clock.
+    pub elapsed_ns: u64 = 0
+    /// Whether the response came from `PageCache` without rendering.
+    pub cache_hit: bool = false
+    /// The user signed in to the admin (by the session cookie), or 0.
+    pub viewer_id: i64 = 0
+    /// Whether that user is an administrator.
+    pub viewer_is_admin: bool = false
+}
+
+/// A filter's result: the body to send and extra headers to add.
+@derive(Eq, Show)
+pub struct FilteredBody {
+    /// Headers added to the response. The server drops the ones it drops from plugin routes
+    /// (malformed, hop-by-hop or framing headers, `Content-Type`, admin cookies).
+    pub headers: Vec<(str, str)> = []
+    pub body: str = ""
+}
+
+/// Filters every public response with a text body, cache hit or miss; static files are sent as
+/// they are. A plugin layer calls the outer `ResponseFilter` first and changes its result, so
+/// filters stack. When a filter fails, the server logs it and sends the unfiltered response.
+pub service ResponseFilter default ResponseFilter.Base {
+    fn filter(info: ResponseInfo, body: str) -> FilteredBody fails { sql.Error };
+}
+
+/// The identity filter: `body` unchanged, no headers.
+pub layer ResponseFilter.Base: ResponseFilter {
+    fn filter(info: ResponseInfo, body: str) -> FilteredBody fails { sql.Error } { FilteredBody { body: body.clone() } }
+}
