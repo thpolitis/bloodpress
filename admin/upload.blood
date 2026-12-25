@@ -105,7 +105,7 @@ pub fn format_size(bytes: u64) -> str {
 
 /// `handle_with` plus media uploads, which write under `cfg.uploads_dir` and so need the file
 /// system. The server sends every admin request here.
-pub fn handle_with_uploads(cfg: Config, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+pub fn handle_with_uploads(cfg: Config, req: http.Request) -> http.Response needs { sql.Db, bloodpress.core.AdminPages, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     if !(req.method() is .Post) || route_of(request_path(req)) != .MediaUpload { return handle_with(cfg, req) }
     try {
         upload_submit(cfg, req)?
@@ -138,8 +138,9 @@ pub fn upload_form_into(mut b: http.HtmlBuf, cfg: Config, auth: Auth) {
 }
 
 /// Validates and stores one upload, then redirects to the library.
-priv fn upload_submit(cfg: Config, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
-    let .Some(auth) = current_auth(req)? else { return forbidden() }
+priv fn upload_submit(cfg: Config, req: http.Request) -> http.Response needs { sql.Db, bloodpress.core.AdminPages, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    let .Some(signed_in) = current_auth(req)? else { return forbidden() }
+    let auth: Auth = with_plugin_menu(signed_in)
     if !can(role_of(auth.user), .UploadFiles) { return forbidden() }
     if cfg.uploads_dir.is_empty() { return message_page(503, "Uploads are disabled", UPLOADS_DISABLED_TEXT) }
     let limits: MultipartLimits = upload_limits(cfg)

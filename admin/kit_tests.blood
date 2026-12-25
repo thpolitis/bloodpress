@@ -68,12 +68,12 @@ priv fn build_request(method: str, target: str, cookie: str, body: str) -> http.
     http.Request.from_wire(wire, move rx)
 }
 
-priv fn get(target: str, cookie: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { std.NotFound } {
+priv fn get(target: str, cookie: str) -> http.Response needs { sql.Db, bloodpress.core.AdminPages, std.sys.Clock, std.sys.Random } fails { std.NotFound } {
     let req: http.Request = build_request("GET", target, cookie, "")?
     handle_with(test_config(), req)
 }
 
-priv fn post(target: str, cookie: str, body: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { std.NotFound } {
+priv fn post(target: str, cookie: str, body: str) -> http.Response needs { sql.Db, bloodpress.core.AdminPages, std.sys.Clock, std.sys.Random } fails { std.NotFound } {
     let req: http.Request = build_request("POST", target, cookie, body)?
     handle_with(test_config(), req)
 }
@@ -120,7 +120,7 @@ priv fn input_value(html: str, field: str) -> str {
 
 /// Logs `login` in with `password` through the real form and returns the `Cookie` header value
 /// for the session, or `""` when the login did not succeed.
-priv fn login_as(login: str, password: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { std.NotFound } {
+priv fn login_as(login: str, password: str) -> str needs { sql.Db, bloodpress.core.AdminPages, std.sys.Clock, std.sys.Random } fails { std.NotFound } {
     let form: http.Response = get("/bp-admin/login", "")?
     let login_token: str = cookie_value(form, LOGIN_CSRF_COOKIE)
     let field: str = input_value(body_of(form), "_login_csrf")
@@ -132,7 +132,7 @@ priv fn login_as(login: str, password: str) -> str needs { sql.Db, std.sys.Clock
 }
 
 /// The CSRF token embedded in the page at `target` for the session `cookie`.
-priv fn csrf_for(target: str, cookie: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { std.NotFound } {
+priv fn csrf_for(target: str, cookie: str) -> str needs { sql.Db, bloodpress.core.AdminPages, std.sys.Clock, std.sys.Random } fails { std.NotFound } {
     input_value(body_of(get(target, cookie)?), CSRF_FIELD)
 }
 

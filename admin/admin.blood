@@ -27,17 +27,19 @@ pub enum Route {
     Settings
     Media
     MediaUpload
+    /// A plugin screen: `slug` from the menu, `subpath` the rest of the path (`/` for none).
+    Plugin { slug: str, subpath: str }
     Unknown
 }
 
 /// Answers a request under `PREFIX` with the default `Config`.
-pub fn handle(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+pub fn handle(req: http.Request) -> http.Response needs { sql.Db, bloodpress.core.AdminPages, std.sys.Clock, std.sys.Random } {
     handle_with(Config {}, req)
 }
 
 /// Answers a request under `PREFIX` with `cfg`. Database and entropy failures answer a generic
 /// 500 page; nothing about the failure reaches the client.
-pub fn handle_with(cfg: Config, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+pub fn handle_with(cfg: Config, req: http.Request) -> http.Response needs { sql.Db, bloodpress.core.AdminPages, std.sys.Clock, std.sys.Random } {
     try {
         dispatch(cfg, req)?
     } catch {
@@ -60,6 +62,7 @@ pub fn route_of(path: str) -> Route {
     let n: u64 = segments.len()
     if n == 0 { return .Dashboard }
     let head: str = segments[0].clone()
+    if head == PLUGINS_SEGMENT { return plugin_route(segments, rest.ends_with("/")) }
     if n == 1 {
         return match head {
             "login" => .Login,
@@ -101,8 +104,23 @@ pub fn route_of(path: str) -> Route {
     .Unknown
 }
 
+/// `PREFIX/plugins/<slug>[/<subpath>]` from its non-empty `segments`; a malformed slug is unknown.
+priv fn plugin_route(segments: Vec<str>, trailing_slash: bool) -> Route {
+    let .Some(slug) = segments.get_view(1) else { return .Unknown }
+    if !is_plugin_slug(slug) { return .Unknown }
+    let n: u64 = segments.len()
+    if n == 2 { return .Plugin { slug: slug.to_owned(), subpath: "/" } }
+    let subpath: str = ""
+    for i in 2..n {
+        subpath.push("/")
+        subpath.push(segments[i])
+    }
+    if trailing_slash { subpath.push("/") }
+    .Plugin { slug: slug.to_owned(), subpath }
+}
+
 priv fn dispatch(cfg: Config, req: http.Request) -> http.Response
-    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    needs { sql.Db, bloodpress.core.AdminPages, std.sys.Clock, std.sys.Random }
     fails { sql.Error, NoEntropy, HashFailure }
 {
     let method: http.Method = req.method()
@@ -116,12 +134,13 @@ priv fn dispatch(cfg: Config, req: http.Request) -> http.Response
     if route is .Login {
         return if is_post { login_submit(cfg, req)? } else { login_form(cfg, req, "", 200)? }
     }
-    let .Some(auth) = current_auth(req)? else {
+    let .Some(signed_in) = current_auth(req)? else {
         if is_post { return forbidden() }
         let target: str = admin_url("/login?next=")
         target.push(url_encode(path))
         return redirect(target)
     }
+    let auth: Auth = with_plugin_menu(signed_in)
     if is_post {
         let fields: Fields = form_fields(req)
         if !csrf_matches(auth.token, fields.get(CSRF_FIELD)) { return forbidden() }
@@ -131,7 +150,7 @@ priv fn dispatch(cfg: Config, req: http.Request) -> http.Response
 }
 
 priv fn get_route(cfg: Config, req: http.Request, auth: Auth, route: Route) -> http.Response
-    needs { sql.Db }
+    needs { sql.Db, bloodpress.core.AdminPages }
     fails { sql.Error }
 {
     let q: Fields = query_fields(req)
@@ -148,12 +167,13 @@ priv fn get_route(cfg: Config, req: http.Request, auth: Auth, route: Route) -> h
         .UserEdit { id } => user_edit_form(auth, id, flash_text(q.get("msg")))?,
         .Settings => settings_form(auth, flash_text(q.get("msg")))?,
         .Media => media_list(cfg, auth, q)?,
+        .Plugin { slug, subpath } => plugin_screen(req, auth, slug, subpath, Fields { pairs: [] })?,
         _ => with_security_headers(http.Response.wrong_method("POST")),
     }
 }
 
 priv fn post_route(cfg: Config, req: http.Request, auth: Auth, route: Route, f: Fields) -> http.Response
-    needs { sql.Db, std.sys.Clock, std.sys.Random }
+    needs { sql.Db, bloodpress.core.AdminPages, std.sys.Clock, std.sys.Random }
     fails { sql.Error }
 {
     match route {
@@ -171,6 +191,7 @@ priv fn post_route(cfg: Config, req: http.Request, auth: Auth, route: Route, f: 
         .UserPassword { id } => user_password(cfg, auth, id, f)?,
         .Settings => settings_save(auth, f)?,
         .MediaUpload => message_page(501, "Uploads unavailable", "This admin was started without file access, so it cannot store uploads."),
+        .Plugin { slug, subpath } => plugin_screen(req, auth, slug, subpath, f)?,
         _ => with_security_headers(http.Response.wrong_method("GET, HEAD")),
     }
 }

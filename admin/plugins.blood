@@ -1,0 +1,130 @@
+/// Plugin screens under `PREFIX/plugins/<slug>`: the menu entries `bloodpress.core.AdminPages`
+/// contributes, filtered by role, and the authenticated, CSRF-checked requests handed to
+/// `AdminPages.page`. Plugin HTML is trusted (it is compiled into the program); everything else a
+/// plugin returns (titles, redirects, statuses) is checked here.
+namespace bloodpress.admin
+
+/// The path segment plugin screens live under.
+pub const PLUGINS_SEGMENT: str = "plugins"
+
+/// The longest plugin slug accepted.
+priv const MAX_PLUGIN_SLUG_BYTES: u64 = 64
+
+/// Whether `slug` is a usable plugin slug: 1 to 64 lowercase ASCII letters, digits and `-`.
+pub fn is_plugin_slug(slug: str) -> bool {
+    if slug.is_empty() || slug.len() > MAX_PLUGIN_SLUG_BYTES { return false }
+    for i in 0..slug.len() {
+        let c: u8 = slug.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// The admin capability behind a plugin's `AdminCapability`.
+pub fn plugin_cap(cap: bloodpress.core.AdminCapability) -> Cap {
+    match cap {
+        .ManageOptions => .ManageSettings,
+        .EditOthersPosts => .EditOthersPosts,
+        .EditPosts => .EditPosts,
+    }
+}
+
+/// `/plugins/<slug>`, the navigation section of a plugin screen.
+pub fn plugin_section(slug: str) -> str {
+    "/$PLUGINS_SEGMENT/$slug"
+}
+
+/// `PREFIX/plugins/<slug>`.
+pub fn plugin_path(slug: str) -> str {
+    admin_url(plugin_section(slug))
+}
+
+/// The plugin menu with entries whose slug is malformed or already taken dropped, in order.
+pub fn plugin_menu() -> Vec<bloodpress.core.AdminMenuItem> needs { bloodpress.core.AdminPages } {
+    let out: Vec<bloodpress.core.AdminMenuItem> = []
+    let seen: Set<str> = []
+    for item in bloodpress.core.AdminPages.menu() {
+        if !is_plugin_slug(item.slug) || seen.contains(item.slug) { continue }
+        let _ = seen.insert(item.slug.clone())
+        out.push(item.clone())
+    }
+    out
+}
+
+/// The plugin menu entries `role` may open.
+pub fn visible_plugin_menu(role: Role) -> Vec<bloodpress.core.AdminMenuItem> needs { bloodpress.core.AdminPages } {
+    let out: Vec<bloodpress.core.AdminMenuItem> = []
+    for item in plugin_menu() {
+        if can(role, plugin_cap(item.capability)) { out.push(item.clone()) }
+    }
+    out
+}
+
+/// `auth` with the plugin menu entries its user may open, for the navigation bar.
+pub fn with_plugin_menu(move auth: Auth) -> Auth needs { bloodpress.core.AdminPages } {
+    let menu: Vec<bloodpress.core.AdminMenuItem> = visible_plugin_menu(role_of(auth.user))
+    Auth { plugin_menu: menu, ..auth }
+}
+
+/// Whether a plugin's `redirect` may be followed: an admin path (`PREFIX` alone or followed by
+/// `/` or `?`) of printable ASCII without spaces or backslashes.
+pub fn is_admin_redirect(location: str) -> bool {
+    if !location.starts_with(PREFIX) { return false }
+    if location.len() > PREFIX.len() {
+        let next: u8 = location.byte(PREFIX.len())
+        if next != '/' && next != '?' { return false }
+    }
+    for i in 0..location.len() {
+        let c: u8 = location.byte(i)
+        if c <= ' ' || c >= 0x7F || c == '\\' { return false }
+    }
+    true
+}
+
+/// The hidden CSRF `<input>` for `auth`'s session, for plugin forms.
+pub fn csrf_input(auth: Auth) -> str {
+    "<input type=\"hidden\" name=\"$CSRF_FIELD\" value=\"${csrf_token(auth.token)}\">"
+}
+
+/// Answers a plugin screen for a signed-in request whose CSRF token (for `POST`) was already
+/// checked: `404` for a slug no plugin serves or a screen the plugin does not know, `403` without
+/// the entry's capability, `303` for an admin redirect, and the plugin's HTML in the admin layout
+/// otherwise. A redirect outside the admin or a status outside `200..=599` is refused with `500`.
+pub fn plugin_screen(req: http.Request, auth: Auth, slug: str, subpath: str, fields: Fields) -> http.Response
+    needs { bloodpress.core.AdminPages }
+    fails { sql.Error }
+{
+    let found: Option<bloodpress.core.AdminMenuItem> = .None
+    for item in plugin_menu() {
+        if item.slug == slug {
+            found = .Some(item.clone())
+            break
+        }
+    }
+    let .Some(item) = found else { return not_found() }
+    if !can(role_of(auth.user), plugin_cap(item.capability)) { return forbidden() }
+    let request: bloodpress.core.AdminRequest = bloodpress.core.AdminRequest {
+        user_id: auth.user.id,
+        role: auth.user.role.clone(),
+        method: http.method_name(req.method()),
+        slug: slug.clone(),
+        subpath: subpath.clone(),
+        query: std.bytes.to_str(req.query()) ?? "",
+        fields: fields.pairs.clone(),
+        csrf_input: csrf_input(auth),
+        base_path: plugin_path(slug),
+    }
+    let .Some(page) = bloodpress.core.AdminPages.page(request)? else { return not_found() }
+    if !page.redirect.is_empty() {
+        if is_admin_redirect(page.redirect) { return redirect(page.redirect) }
+        return message_page(500, "Server error", "A plugin screen answered with a redirect outside the admin.")
+    }
+    if page.status < 200 || page.status > 599 {
+        return message_page(500, "Server error", "A plugin screen answered with an invalid status.")
+    }
+    let title: str = if page.title.is_empty() { item.title.clone() } else { page.title.clone() }
+    let b: http.HtmlBuf = page_start(auth, plugin_section(slug), title)
+    b.raw(page.body_html)
+    page_finish(move b, page.status)
+}

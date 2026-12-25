@@ -13,11 +13,13 @@ priv const TOKEN_BYTES: u64 = 32
 priv const TOKEN_CHARS: u64 = 43
 priv const CSRF_CONTEXT: str = "bloodpress admin csrf v1"
 
-/// A signed-in request: the user and the raw session token from the cookie.
+/// A signed-in request: the user, the raw session token from the cookie, and the plugin menu
+/// entries the user may open (filled in by the dispatcher).
 @derive(Eq, Show)
 pub struct Auth {
     pub user: bloodpress.core.User
     pub token: str
+    pub plugin_menu: Vec<bloodpress.core.AdminMenuItem> = []
 }
 
 /// The random source failed, so no token could be made.

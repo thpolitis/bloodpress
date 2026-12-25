@@ -59,8 +59,8 @@ pub fn admin_url(path: str) -> str {
     out
 }
 
-/// Starts a full admin page for `auth`: head, top bar with the sections `auth` may see (the
-/// `section` one highlighted), and the opening of `<main>` with `title`.
+/// Starts a full admin page for `auth`: head, top bar with the sections and plugin screens `auth`
+/// may see (the `section` one highlighted), and the opening of `<main>` with `title`.
 pub fn page_start(auth: Auth, section: str, title: str) -> http.HtmlBuf {
     let b: http.HtmlBuf = http.HtmlBuf.with_capacity(16384)
     head_into(mut b, title)
@@ -73,6 +73,15 @@ pub fn page_start(auth: Auth, section: str, title: str) -> http.HtmlBuf {
         if item.0 == section { b.raw(r#" class="on""#) }
         b.raw(">")
         b.text(item.1)
+        b.raw("</a>")
+    }
+    for item in auth.plugin_menu {
+        let item_section: str = plugin_section(item.slug)
+        b.raw("<a")
+        let _ = b.attr_url("href", admin_url(item_section))
+        if item_section == section { b.raw(r#" class="on""#) }
+        b.raw(">")
+        b.text(item.title)
         b.raw("</a>")
     }
     b.raw(r#"<span class="who">"#)

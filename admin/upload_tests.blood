@@ -34,12 +34,12 @@ priv fn build_upload(target: str, cookie: str, content_type: str, body: [u8]) ->
     http.Request.from_wire(wire, move rx)
 }
 
-priv fn send_upload(cfg: Config, cookie: str, body: [u8]) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.NotFound } {
+priv fn send_upload(cfg: Config, cookie: str, body: [u8]) -> http.Response needs { sql.Db, bloodpress.core.AdminPages, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.NotFound } {
     let req: http.Request = build_upload("/bp-admin/media/upload", cookie, "multipart/form-data; boundary=$TEST_BOUNDARY", body)?
     handle_with_uploads(cfg, req)
 }
 
-priv fn get_with(cfg: Config, target: str, cookie: str) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.NotFound } {
+priv fn get_with(cfg: Config, target: str, cookie: str) -> http.Response needs { sql.Db, bloodpress.core.AdminPages, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { std.NotFound } {
     let req: http.Request = build_request("GET", target, cookie, "")?
     handle_with_uploads(cfg, req)
 }
@@ -66,7 +66,7 @@ test "the upload route is POST-only and the plain handler cannot store files" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bp-upload")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
             set_test_time()
             seed_site()?
             let cfg: Config = upload_config(tmp.path())
@@ -82,7 +82,7 @@ test "an author uploads an image: file, attachment post, meta and redirect" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bp-upload")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
             set_test_time()
             seed_site()?
             bloodpress.core.set_option("siteurl", "http://example.com/")?
@@ -120,7 +120,7 @@ test "names collide into -1, -2 and are sanitised WordPress-style" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bp-upload")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
             set_test_time()
             seed_site()?
             let cfg: Config = upload_config(tmp.path())
@@ -174,7 +174,7 @@ test "oversized uploads are refused with 413 and write nothing" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bp-upload")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
             set_test_time()
             seed_site()?
             let cfg: Config = upload_config(tmp.path())
@@ -199,7 +199,7 @@ test "wrong extensions and mismatched content are refused with 415" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bp-upload")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
             set_test_time()
             seed_site()?
             let cfg: Config = upload_config(tmp.path())
@@ -231,7 +231,7 @@ test "uploads need the CSRF token, a session and an upload-capable role" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bp-upload")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
             set_test_time()
             seed_site()?
             let cfg: Config = upload_config(tmp.path())
@@ -258,7 +258,7 @@ test "malformed or empty forms are refused" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bp-upload")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
             set_test_time()
             seed_site()?
             let cfg: Config = upload_config(tmp.path())
@@ -280,7 +280,7 @@ test "malformed or empty forms are refused" {
 
 test "with no uploads directory the form is replaced by a note and POSTs are refused" {
     provide { std.sys.Host } {
-        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
             set_test_time()
             seed_site()?
             let cfg: Config = Config { hash: TEST_HASH }
@@ -306,7 +306,7 @@ test "a month folder that is a symlink is never written through" {
         std.sys.Fs.make_dir_all(uploads)?
         std.sys.Fs.make_dir_all("$outside/12")?
         std.sys.Fs.symlink(outside, "$uploads/2026")?
-        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
             set_test_time()
             seed_site()?
             let cfg: Config = upload_config(uploads)
@@ -325,7 +325,7 @@ test "image uploads record each format's dimensions" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bp-upload")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
             set_test_time()
             seed_site()?
             let cfg: Config = upload_config(tmp.path())

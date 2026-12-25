@@ -1,0 +1,191 @@
+namespace bloodpress.admin
+
+/// A plugin with three screens of different capabilities plus a malformed and a duplicate entry
+/// the admin must ignore. `seo` stores `seo_title` on POST and redirects back.
+priv layer TestAdminPages: bloodpress.core.AdminPages needs { bloodpress.core.AdminPages, sql.Db } {
+    fn menu() -> Vec<bloodpress.core.AdminMenuItem> {
+        let items: Vec<bloodpress.core.AdminMenuItem> = bloodpress.core.AdminPages.menu()
+        items.push(bloodpress.core.AdminMenuItem { slug: "seo", title: "SEO <tools>", capability: .ManageOptions })
+        items.push(bloodpress.core.AdminMenuItem { slug: "forms", title: "Forms", capability: .EditOthersPosts })
+        items.push(bloodpress.core.AdminMenuItem { slug: "notes", title: "Notes", capability: .EditPosts })
+        items.push(bloodpress.core.AdminMenuItem { slug: "Bad Slug", title: "Malformed entry", capability: .EditPosts })
+        items.push(bloodpress.core.AdminMenuItem { slug: "seo", title: "Duplicate entry", capability: .EditPosts })
+        items
+    }
+
+    fn page(req: bloodpress.core.AdminRequest) -> Option<bloodpress.core.AdminPage> fails { sql.Error } {
+        if req.slug == "seo" {
+            if req.subpath == "/" {
+                let body: str = "<form method=\"post\" action=\"${req.base_path}/save\">${req.csrf_input}<p class=\"probe\">user=${req.user_id} role=${req.role} method=${req.method} q=${req.query}</p></form>"
+                return .Some(bloodpress.core.AdminPage { title: "SEO <settings>", body_html: body })
+            }
+            if req.subpath == "/save" && req.method == "POST" {
+                let title: str = http.Form.get_cloned(req.fields, "title") ?? ""
+                bloodpress.core.set_option("seo_title", title)?
+                return .Some(bloodpress.core.AdminPage { redirect: "${req.base_path}?msg=saved" })
+            }
+            if req.subpath == "/away" { return .Some(bloodpress.core.AdminPage { redirect: "https://example.com/bp-admin/" }) }
+            if req.subpath == "/sneaky" { return .Some(bloodpress.core.AdminPage { redirect: "/bp-adminx/" }) }
+            if req.subpath == "/split" { return .Some(bloodpress.core.AdminPage { redirect: "/bp-admin/\r\nSet-Cookie: a=b" }) }
+            if req.subpath == "/teapot" { return .Some(bloodpress.core.AdminPage { status: 418, body_html: "<p>short and stout</p>" }) }
+            if req.subpath == "/bad-status" { return .Some(bloodpress.core.AdminPage { status: 42 }) }
+        }
+        if req.slug == "notes" {
+            return .Some(bloodpress.core.AdminPage { body_html: "<p class=\"probe\">notes ${req.method} ${req.subpath} fields=${req.fields.len()}</p>" })
+        }
+        bloodpress.core.AdminPages.page(req)?
+    }
+    ..
+}
+
+priv fn plugin_link(slug: str) -> str {
+    "href=\"/bp-admin/plugins/$slug\""
+}
+
+test "plugin slugs, capabilities and redirects are validated" {
+    assert is_plugin_slug("seo")
+    assert is_plugin_slug("contact-form-7")
+    assert !is_plugin_slug("")
+    assert !is_plugin_slug("SEO")
+    assert !is_plugin_slug("a_b")
+    assert !is_plugin_slug("a/b")
+    assert !is_plugin_slug("καφές")
+    let long: str = ""
+    for _ in 0..65 { long.push("a") }
+    assert !is_plugin_slug(long)
+    assert plugin_cap(.ManageOptions) == Cap.ManageSettings
+    assert can(.Editor, plugin_cap(.EditOthersPosts)) && !can(.Author, plugin_cap(.EditOthersPosts))
+    assert can(.Author, plugin_cap(.EditPosts)) && !can(.Editor, plugin_cap(.ManageOptions))
+    assert is_admin_redirect("/bp-admin")
+    assert is_admin_redirect("/bp-admin/plugins/seo?msg=saved")
+    assert is_admin_redirect("/bp-admin?x=1")
+    assert !is_admin_redirect("/bp-adminx/")
+    assert !is_admin_redirect("https://example.com/bp-admin/")
+    assert !is_admin_redirect("//example.com/bp-admin/")
+    assert !is_admin_redirect("/bp-admin/\r\nSet-Cookie: a=b")
+    assert !is_admin_redirect("/bp-admin/a b")
+    assert !is_admin_redirect("/bp-admin/\\evil")
+    assert !is_admin_redirect("")
+}
+
+test "plugin routes parse slug and subpath" {
+    assert route_of("/bp-admin/plugins/notes") == Route.Plugin { slug: "notes", subpath: "/" }
+    assert route_of("/bp-admin/plugins/notes/") == Route.Plugin { slug: "notes", subpath: "/" }
+    assert route_of("/bp-admin/plugins/notes/a/b") == Route.Plugin { slug: "notes", subpath: "/a/b" }
+    assert route_of("/bp-admin/plugins/notes/a/b/") == Route.Plugin { slug: "notes", subpath: "/a/b/" }
+    assert route_of("/bp-admin//plugins//notes//x") == Route.Plugin { slug: "notes", subpath: "/x" }
+    assert route_of("/bp-admin/plugins") == Route.Unknown
+    assert route_of("/bp-admin/plugins/NOTES") == Route.Unknown
+    assert route_of("/bp-admin/plugins/a%2Fb") == Route.Unknown
+}
+
+test "the menu lists plugin screens each role may open, once, with escaped titles" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, TestAdminPages } {
+        set_test_time()
+        seed_site()?
+        assert visible_plugin_menu(.Administrator).len() == 3
+        assert visible_plugin_menu(.Editor).len() == 2
+        assert visible_plugin_menu(.Author).len() == 1
+        assert visible_plugin_menu(.NoAccess).is_empty()
+        let admin: str = body_of(get("/bp-admin/", login_as("admin", "correct horse")?)?)
+        assert find_text(admin, plugin_link("seo")) is .Some(_)
+        assert find_text(admin, plugin_link("forms")) is .Some(_)
+        assert find_text(admin, plugin_link("notes")) is .Some(_)
+        assert find_text(admin, "SEO &lt;tools&gt;") is .Some(_)
+        assert find_text(admin, "SEO <tools>") is .None
+        assert find_text(admin, "Malformed entry") is .None
+        assert find_text(admin, "Duplicate entry") is .None
+        let editor: str = body_of(get("/bp-admin/", login_as("eddie", "correct horse")?)?)
+        assert find_text(editor, plugin_link("seo")) is .None
+        assert find_text(editor, plugin_link("forms")) is .Some(_)
+        assert find_text(editor, plugin_link("notes")) is .Some(_)
+        let author: str = body_of(get("/bp-admin/posts", login_as("autumn", "correct horse")?)?)
+        assert find_text(author, plugin_link("seo")) is .None
+        assert find_text(author, plugin_link("forms")) is .None
+        assert find_text(author, plugin_link("notes")) is .Some(_)
+    }
+}
+
+test "plugin screens render in the admin layout with the request they asked for" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, TestAdminPages } {
+        set_test_time()
+        seed_site()?
+        let cookie: str = login_as("admin", "correct horse")?
+        let admin_id: i64 = (bloodpress.core.user_by_login("admin")? ?? fail std.NotFound {}).id
+        let r: http.Response = get("/bp-admin/plugins/seo?tab=x%20y", cookie)?
+        assert r.status == 200
+        assert r.header("content-security-policy") is .Some(_)
+        let html: str = body_of(r)
+        assert find_text(html, "<h1>SEO &lt;settings&gt;</h1>") is .Some(_)
+        assert find_text(html, "<p class=\"probe\">user=$admin_id role=administrator method=GET q=tab=x%20y</p>") is .Some(_)
+        assert find_text(html, "<a href=\"/bp-admin/plugins/seo\" class=\"on\">") is .Some(_)
+        assert find_text(html, "action=\"/bp-admin/plugins/seo/save\"") is .Some(_)
+        assert input_value(html, CSRF_FIELD).len() == 64
+        assert find_text(html, "</html>") is .Some(_)
+        let notes: str = body_of(get("/bp-admin/plugins/notes/a/b/", cookie)?)
+        assert find_text(notes, "notes GET /a/b/ fields=0") is .Some(_)
+        assert find_text(notes, "<h1>Notes</h1>") is .Some(_)
+        let teapot: http.Response = get("/bp-admin/plugins/seo/teapot", cookie)?
+        assert teapot.status == 418
+        assert find_text(body_of(teapot), "short and stout") is .Some(_)
+        assert get("/bp-admin/plugins/seo/bad-status", cookie)?.status == 500
+    }
+}
+
+test "plugin POSTs need the session CSRF token" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, TestAdminPages } {
+        set_test_time()
+        seed_site()?
+        let cookie: str = login_as("admin", "correct horse")?
+        assert post("/bp-admin/plugins/seo/save", cookie, "title=Sneaky")?.status == 403
+        assert post("/bp-admin/plugins/seo/save", cookie, "_csrf=deadbeef&title=Sneaky")?.status == 403
+        assert post("/bp-admin/plugins/seo/save", "", "title=Sneaky")?.status == 403
+        assert bloodpress.core.option("seo_title")? is .None
+        let token: str = csrf_for("/bp-admin/plugins/seo", cookie)?
+        let saved: http.Response = post("/bp-admin/plugins/seo/save", cookie, "_csrf=$token&title=${url_encode("Καφές & co")}")?
+        assert saved.status == 303
+        assert location_of(saved) == "/bp-admin/plugins/seo?msg=saved"
+        assert bloodpress.core.option("seo_title")? == .Some("Καφές & co")
+        let echoed: http.Response = post("/bp-admin/plugins/notes", cookie, "_csrf=$token&a=1&b=2")?
+        assert echoed.status == 200
+        assert find_text(body_of(echoed), "notes POST / fields=3") is .Some(_)
+    }
+}
+
+test "unknown plugin screens are 404s and missing capabilities 403s" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, TestAdminPages } {
+        set_test_time()
+        seed_site()?
+        let admin: str = login_as("admin", "correct horse")?
+        assert get("/bp-admin/plugins/nope", admin)?.status == 404
+        assert get("/bp-admin/plugins/Bad%20Slug", admin)?.status == 404
+        assert get("/bp-admin/plugins/forms", admin)?.status == 404
+        assert get("/bp-admin/plugins/seo/unknown", admin)?.status == 404
+        assert get("/bp-admin/plugins", admin)?.status == 404
+        let editor: str = login_as("eddie", "correct horse")?
+        assert get("/bp-admin/plugins/seo", editor)?.status == 403
+        let editor_token: str = csrf_for("/bp-admin/plugins/notes", editor)?
+        assert post("/bp-admin/plugins/seo/save", editor, "_csrf=$editor_token&title=x")?.status == 403
+        assert bloodpress.core.option("seo_title")? is .None
+        let author: str = login_as("autumn", "correct horse")?
+        assert get("/bp-admin/plugins/forms", author)?.status == 403
+        assert get("/bp-admin/plugins/notes", author)?.status == 200
+        let anonymous: http.Response = get("/bp-admin/plugins/notes", "")?
+        assert anonymous.status == 303
+        assert location_of(anonymous) == "/bp-admin/login?next=%2Fbp-admin%2Fplugins%2Fnotes"
+    }
+}
+
+test "plugin redirects outside the admin are refused" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, TestAdminPages } {
+        set_test_time()
+        seed_site()?
+        let cookie: str = login_as("admin", "correct horse")?
+        for sub in ["/away", "/sneaky", "/split"] {
+            let r: http.Response = get("/bp-admin/plugins/seo$sub", cookie)?
+            assert r.status == 500
+            assert location_of(r) == ""
+            assert find_text(body_of(r), "example.com") is .None
+        }
+    }
+}

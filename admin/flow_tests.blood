@@ -1,7 +1,7 @@
 namespace bloodpress.admin
 
 test "login, dashboard, create, edit, trash, restore, delete, logout" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
         set_test_time()
         seed_site()?
 
@@ -65,7 +65,7 @@ test "login, dashboard, create, edit, trash, restore, delete, logout" {
 }
 
 test "every state-changing POST requires the session CSRF token" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
         set_test_time()
         seed_site()?
         let cookie: str = login_as("admin", "correct horse")?
@@ -85,7 +85,7 @@ test "every state-changing POST requires the session CSRF token" {
 }
 
 test "the login form needs its double-submit token" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
         set_test_time()
         seed_site()?
         let missing: http.Response = post("/bp-admin/login", "", "log=admin&pwd=correct+horse")?
@@ -100,7 +100,7 @@ test "the login form needs its double-submit token" {
 }
 
 test "session cookie attributes" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
         set_test_time()
         seed_site()?
         let form: http.Response = get("/bp-admin/login", "")?
@@ -128,7 +128,7 @@ test "session cookie attributes" {
 }
 
 test "imported phpass and bcrypt hashes log in and are rehashed to argon2id" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
         set_test_time()
         seed_site()?
         let _ = bloodpress.core.save_user(bloodpress.core.User { login: "legacy", role: "editor", password_hash: r"$P$BABCDEFGHAVUivNCqpGnfR.LO3HL.G0" })?
@@ -149,7 +149,7 @@ test "imported phpass and bcrypt hashes log in and are rehashed to argon2id" {
 }
 
 test "failed logins are throttled per login" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
         set_test_time()
         seed_site()?
         for _i in 0..5 {
@@ -171,7 +171,7 @@ test "failed logins are throttled per login" {
 }
 
 test "unknown users and wrong passwords get the same answer" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
         set_test_time()
         seed_site()?
         let form: http.Response = get("/bp-admin/login", "")?
@@ -188,7 +188,7 @@ test "unknown users and wrong passwords get the same answer" {
 }
 
 test "subscribers cannot sign in to the admin" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
         set_test_time()
         seed_site()?
         assert login_as("subby", "correct horse")?.is_empty()

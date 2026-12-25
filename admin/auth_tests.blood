@@ -31,7 +31,7 @@ test "CSRF tokens are bound to the session and compared exactly" {
 }
 
 test "sessions expire after 14 days and are purged at the next login" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
         set_test_time()
         seed_site()?
         let admin: bloodpress.core.User = bloodpress.core.user_by_login("admin")? ?? fail std.NotFound {}
@@ -49,7 +49,7 @@ test "sessions expire after 14 days and are purged at the next login" {
 }
 
 test "logout and password changes end sessions" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
         set_test_time()
         seed_site()?
         let admin: bloodpress.core.User = bloodpress.core.user_by_login("admin")? ?? fail std.NotFound {}
@@ -64,7 +64,7 @@ test "logout and password changes end sessions" {
 }
 
 test "forged, malformed and demoted sessions are rejected" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
         set_test_time()
         seed_site()?
         let forged: str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
@@ -106,7 +106,7 @@ test "capabilities follow the WordPress roles" {
 }
 
 test "authors are confined to their own posts" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
         set_test_time()
         seed_site()?
         let admin: bloodpress.core.User = bloodpress.core.user_by_login("admin")? ?? fail std.NotFound {}
