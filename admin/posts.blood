@@ -7,6 +7,8 @@ priv const MAX_CONTENT_BYTES: u64 = 4194304
 priv const MAX_EXCERPT_BYTES: u64 = 65536
 priv const MAX_TAGS: u64 = 50
 priv const MAX_SLUG_ATTEMPTS: i64 = 100
+/// The longest plugin editor message shown; longer ones are cut.
+priv const MAX_PLUGIN_MESSAGE_BYTES: u64 = 500
 priv const TRASH_STATUS_META: str = "_wp_trash_meta_status"
 priv const TRASH_TIME_META: str = "_wp_trash_meta_time"
 priv const THUMBNAIL_META: str = "_thumbnail_id"
@@ -133,6 +135,9 @@ priv struct PostDraft {
     priv tags: str
     priv thumbnail: str
     priv template: str
+    /// The submitted form fields when the editor is shown again after a refused save, for
+    /// `AdminPages.editor_fields`; empty when the editor is opened.
+    priv submitted: Vec<(str, str)> = []
 }
 
 /// The empty editor for a new post or page.
@@ -169,7 +174,8 @@ pub fn post_edit_form(auth: Auth, id: i64, notice: str) -> http.Response needs {
 }
 
 /// The editor form. Plugin fields from `AdminPages.editor_fields` sit in their own card below the
-/// excerpt, inside the form, so they are submitted with it.
+/// excerpt, inside the form, so they are submitted with it; after a refused save they get the
+/// submitted fields back.
 priv fn post_editor(auth: Auth, draft: PostDraft, errors: Vec<str>, notice: str, status: u16) -> http.Response needs { sql.Db, bloodpress.core.AdminPages } fails { sql.Error } {
     let p: bloodpress.core.Post = draft.post.clone()
     let is_new: bool = p.id == 0
@@ -187,7 +193,7 @@ priv fn post_editor(auth: Auth, draft: PostDraft, errors: Vec<str>, notice: str,
     textarea_into(mut b, Field { label: "Content (HTML)", name: "content", value: p.content.clone(), class: "content" })
     textarea_into(mut b, Field { label: "Excerpt", name: "excerpt", value: p.excerpt.clone(), class: "" })
     b.raw("</div>")
-    let plugin_fields: str = bloodpress.core.AdminPages.editor_fields(p)?
+    let plugin_fields: str = bloodpress.core.AdminPages.editor_fields(p, draft.submitted)?
     if !plugin_fields.is_empty() {
         b.raw(r#"<div class="card">"#)
         b.raw(plugin_fields)
@@ -239,9 +245,11 @@ pub fn site_zone() -> Zone needs { sql.Db } fails { sql.Error } {
     zone_from_options(bloodpress.core.option("timezone_string")? ?? "", bloodpress.core.option("gmt_offset")? ?? "")
 }
 
-/// Validates and stores the editor form; `id` 0 creates an entry of `new_kind`. After a successful
-/// save every submitted field goes to `AdminPages.save_editor_fields`, then `ContentEvents` hears
-/// `PostSaved`, preceded by `TermsChanged` when the save created tags.
+/// Validates and stores the editor form; `id` 0 creates an entry of `new_kind`. The messages of
+/// `AdminPages.check_editor_fields` join the core's own errors, and any error re-shows the editor
+/// with `422` and stores nothing. After a successful save every submitted field goes to
+/// `AdminPages.save_editor_fields`, then `ContentEvents` hears `PostSaved`, preceded by
+/// `TermsChanged` when the save created tags.
 pub fn post_save(auth: Auth, new_kind: str, id: i64, f: Fields) -> http.Response needs { sql.Db, bloodpress.core.AdminPages, bloodpress.core.ContentEvents, std.Log, std.sys.Clock } fails { sql.Error } {
     let base: bloodpress.core.Post = if id == 0 {
         if !can_create(auth.user, new_kind) { return forbidden() }
@@ -333,6 +341,10 @@ pub fn post_save(auth: Auth, new_kind: str, id: i64, f: Fields) -> http.Response
         modified_at: format_datetime(now),
         ..base.clone()
     }
+    for message in bloodpress.core.AdminPages.check_editor_fields(updated, f.pairs)? {
+        let text: str = message.trim()
+        errors.push(if text.is_empty() { "A plugin refused the submitted fields." } else { clip(text, MAX_PLUGIN_MESSAGE_BYTES) })
+    }
     if !errors.is_empty() {
         let draft: PostDraft = PostDraft {
             post: updated,
@@ -341,6 +353,7 @@ pub fn post_save(auth: Auth, new_kind: str, id: i64, f: Fields) -> http.Response
             tags,
             thumbnail,
             template,
+            submitted: f.pairs.clone(),
         }
         return post_editor(auth, draft, errors, "", 422)?
     }

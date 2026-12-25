@@ -1,11 +1,26 @@
 namespace bloodpress.admin
 
-/// A plugin adding a `subtitle` field to the editor, stored as post meta.
+/// A plugin adding a `subtitle` field to the editor, stored as post meta, at most 20 bytes long.
+/// After a refused save the field shows what was submitted; otherwise the stored value.
 priv layer SubtitleFields: bloodpress.core.AdminPages needs { bloodpress.core.AdminPages, sql.Db } {
-    fn editor_fields(post: bloodpress.core.Post) -> str fails { sql.Error } {
-        let base: str = bloodpress.core.AdminPages.editor_fields(post)?
-        let current: str = if post.id == 0 { "" } else { bloodpress.core.post_meta(post.id, "subtitle")? ?? "" }
-        "$base<label for=\"f-subtitle\">Subtitle for ${post.kind}</label><input type=\"text\" id=\"f-subtitle\" name=\"subtitle\" value=\"${bloodpress.core.escape_html(current)}\">"
+    fn editor_fields(post: bloodpress.core.Post, submitted: Vec<(str, str)>) -> str fails { sql.Error } {
+        let base: str = bloodpress.core.AdminPages.editor_fields(post, submitted)?
+        let current: str = if !submitted.is_empty() {
+            http.Form.get_cloned(submitted, "subtitle") ?? ""
+        } else if post.id == 0 {
+            ""
+        } else {
+            bloodpress.core.post_meta(post.id, "subtitle")? ?? ""
+        }
+        "$base<label for=\"f-subtitle\">Subtitle for ${post.kind}</label><input type=\"text\" id=\"f-subtitle\" name=\"subtitle\" value=\"${bloodpress.core.escape_html(current)}\"><p class=\"probe\">submitted=${submitted.len()}</p>"
+    }
+
+    fn check_editor_fields(post: bloodpress.core.Post, fields: Vec<(str, str)>) -> Vec<str> fails { sql.Error } {
+        let errors: Vec<str> = bloodpress.core.AdminPages.check_editor_fields(post, fields)?
+        let subtitle: str = http.Form.get_cloned(fields, "subtitle") ?? ""
+        if subtitle.len() > 20 { errors.push("The subtitle must be at most 20 bytes <short>.") }
+        if subtitle == "blank" { errors.push("  ") }
+        errors
     }
 
     fn save_editor_fields(post_id: i64, fields: Vec<(str, str)>) fails { sql.Error } {

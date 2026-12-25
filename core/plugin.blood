@@ -109,7 +109,13 @@ pub service AdminPages default AdminPages.Base {
     fn menu() -> Vec<AdminMenuItem>;
     fn page(req: AdminRequest) -> Option<AdminPage> fails { sql.Error };
     /// Extra HTML printed inside the post and page editor form (inputs named by the plugin).
-    fn editor_fields(post: Post) -> str fails { sql.Error };
+    /// `submitted` holds every form field when the editor is shown again after a refused save, so
+    /// the plugin can keep what was typed; it is empty when the editor is opened.
+    fn editor_fields(post: Post, submitted: Vec<(str, str)>) -> str fails { sql.Error };
+    /// Called before the editor saves, with the post as it would be stored (`id` 0 for a new one)
+    /// and every submitted form field. Returns error messages (plain text, escaped by the admin);
+    /// any message refuses the save with `422`, together with the core's own errors. `[]` accepts.
+    fn check_editor_fields(post: Post, fields: Vec<(str, str)>) -> Vec<str> fails { sql.Error };
     /// Called after the editor saves `post_id`, with every submitted form field.
     fn save_editor_fields(post_id: i64, fields: Vec<(str, str)>) fails { sql.Error };
 }
@@ -117,7 +123,8 @@ pub service AdminPages default AdminPages.Base {
 pub layer AdminPages.Base: AdminPages {
     fn menu() -> Vec<AdminMenuItem> { [] }
     fn page(req: AdminRequest) -> Option<AdminPage> fails { sql.Error } { .None }
-    fn editor_fields(post: Post) -> str fails { sql.Error } { "" }
+    fn editor_fields(post: Post, submitted: Vec<(str, str)>) -> str fails { sql.Error } { "" }
+    fn check_editor_fields(post: Post, fields: Vec<(str, str)>) -> Vec<str> fails { sql.Error } { [] }
     fn save_editor_fields(post_id: i64, fields: Vec<(str, str)>) fails { sql.Error } {}
 }
 

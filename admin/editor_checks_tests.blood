@@ -1,0 +1,137 @@
+namespace bloodpress.admin
+
+/// A second plugin requiring `rating` to be 1 to 5; its message names the post it was given, so
+/// tests see the unsaved value (`id` 0 for a new post).
+priv layer RatingFields: bloodpress.core.AdminPages needs { bloodpress.core.AdminPages, sql.Db } {
+    fn editor_fields(post: bloodpress.core.Post, submitted: Vec<(str, str)>) -> str fails { sql.Error } {
+        let base: str = bloodpress.core.AdminPages.editor_fields(post, submitted)?
+        let rating: str = http.Form.get_cloned(submitted, "rating") ?? ""
+        "$base<input type=\"number\" name=\"rating\" value=\"${bloodpress.core.escape_html(rating)}\">"
+    }
+
+    fn check_editor_fields(post: bloodpress.core.Post, fields: Vec<(str, str)>) -> Vec<str> fails { sql.Error } {
+        let errors: Vec<str> = bloodpress.core.AdminPages.check_editor_fields(post, fields)?
+        let rating: str = http.Form.get_cloned(fields, "rating") ?? "3"
+        let n: i64 = std.num.parse_i64(rating) ?? 0
+        if n < 1 || n > 5 { errors.push("Rate post ${post.id} (${post.kind}, ${post.title}) from 1 to 5.") }
+        errors
+    }
+
+    fn save_editor_fields(post_id: i64, fields: Vec<(str, str)>) fails { sql.Error } {
+        bloodpress.core.AdminPages.save_editor_fields(post_id, fields)?
+        if http.Form.get_cloned(fields, "rating") is .Some(value) { bloodpress.core.set_post_meta(post_id, "rating", value)? }
+    }
+    ..
+}
+
+priv fn entry_count() -> i64 needs { sql.Db } fails { sql.Error } {
+    bloodpress.core.count_posts(bloodpress.core.PostQuery { kind: "post", status: bloodpress.core.ANY_STATUS })?
+}
+
+test "a plugin check refuses a new post and nothing is written" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null, SubtitleFields } {
+        set_test_time()
+        seed_site()?
+        let cookie: str = login_as("admin", "correct horse")?
+        let token: str = csrf_for("/bp-admin/posts/new", cookie)?
+        let refused: http.Response = post("/bp-admin/posts/new", cookie, "_csrf=$token&post_title=Fresh&post_status=publish&tags_input=brand-new-tag&subtitle=${url_encode("far too long for the field")}")?
+        assert refused.status == 422
+        let html: str = body_of(refused)
+        assert find_text(html, "The subtitle must be at most 20 bytes &lt;short&gt;.") is .Some(_)
+        assert find_text(html, "<short>") is .None
+        assert find_text(html, "value=\"Fresh\"") is .Some(_)
+        assert find_text(html, "value=\"far too long for the field\"") is .Some(_)
+        assert entry_count()? == 0
+        assert bloodpress.core.term_by_slug("post_tag", "brand-new-tag")? is .None
+        assert sql"SELECT count(*) FROM post_meta".scalar<i64>()? == 0
+    }
+}
+
+test "a plugin check refuses an update and leaves the stored post alone" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null, SubtitleFields } {
+        set_test_time()
+        seed_site()?
+        let cookie: str = login_as("admin", "correct horse")?
+        let token: str = csrf_for("/bp-admin/posts/new", cookie)?
+        let created: http.Response = post("/bp-admin/posts/new", cookie, "_csrf=$token&post_title=Kept&post_status=draft&subtitle=short")?
+        assert created.status == 303
+        let id: i64 = edited_id(location_of(created))
+        let before: bloodpress.core.Post = bloodpress.core.post(id)? ?? fail std.NotFound {}
+        let refused: http.Response = post("/bp-admin/edit/$id", cookie, "_csrf=$token&post_title=Renamed&post_status=publish&subtitle=${url_encode("much longer than twenty")}")?
+        assert refused.status == 422
+        assert find_text(body_of(refused), "value=\"much longer than twenty\"") is .Some(_)
+        let after: bloodpress.core.Post = bloodpress.core.post(id)? ?? fail std.NotFound {}
+        assert after == before
+        assert bloodpress.core.post_meta(id, "subtitle")? == .Some("short")
+    }
+}
+
+test "core and plugin errors are shown together and submitted fields reach the re-shown editor" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null, SubtitleFields } {
+        set_test_time()
+        seed_site()?
+        let cookie: str = login_as("admin", "correct horse")?
+        let blank: str = body_of(get("/bp-admin/posts/new", cookie)?)
+        assert find_text(blank, "submitted=0") is .Some(_)
+        let token: str = input_value(blank, CSRF_FIELD)
+        let both: http.Response = post("/bp-admin/posts/new", cookie, "_csrf=$token&post_title=Both&post_status=bogus&subtitle=${url_encode("καφές καφές καφές")}")?
+        assert both.status == 422
+        let html: str = body_of(both)
+        assert find_text(html, "Choose a valid status.") is .Some(_)
+        assert find_text(html, "The subtitle must be at most 20 bytes &lt;short&gt;.") is .Some(_)
+        assert find_text(html, "submitted=4") is .Some(_)
+        assert find_text(html, "value=\"καφές καφές καφές\"") is .Some(_)
+        let core_only: str = body_of(post("/bp-admin/posts/new", cookie, "_csrf=$token&post_title=Core&post_status=bogus&subtitle=ok")?)
+        assert find_text(core_only, "Choose a valid status.") is .Some(_)
+        assert find_text(core_only, "at most 20 bytes") is .None
+        assert find_text(core_only, "value=\"ok\"") is .Some(_)
+        let blank_message: http.Response = post("/bp-admin/posts/new", cookie, "_csrf=$token&post_title=Blank&post_status=draft&subtitle=blank")?
+        assert blank_message.status == 422
+        assert find_text(body_of(blank_message), "A plugin refused the submitted fields.") is .Some(_)
+        assert entry_count()? == 0
+        let created: http.Response = post("/bp-admin/posts/new", cookie, "_csrf=$token&post_title=Fine&post_status=draft&subtitle=ok")?
+        let id: i64 = edited_id(location_of(created))
+        let editor: str = body_of(get("/bp-admin/edit/$id", cookie)?)
+        assert find_text(editor, "submitted=0") is .Some(_)
+        assert find_text(editor, "value=\"ok\"") is .Some(_)
+    }
+}
+
+test "stacked plugin layers both check the unsaved post and both messages are shown" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, SubtitleFields, RatingFields, bloodpress.core.ContentEvents.Base, std.Log.Null } {
+        set_test_time()
+        seed_site()?
+        let cookie: str = login_as("admin", "correct horse")?
+        let token: str = csrf_for("/bp-admin/pages/new", cookie)?
+        let refused: http.Response = post("/bp-admin/pages/new", cookie, "_csrf=$token&post_title=${url_encode("A <b> page")}&post_status=draft&subtitle=${url_encode("a subtitle well over twenty")}&rating=9")?
+        assert refused.status == 422
+        let html: str = body_of(refused)
+        assert find_text(html, "The subtitle must be at most 20 bytes &lt;short&gt;.") is .Some(_)
+        assert find_text(html, "Rate post 0 (page, A &lt;b&gt; page) from 1 to 5.") is .Some(_)
+        assert find_text(html, "name=\"rating\" value=\"9\"") is .Some(_)
+        let only_rating: str = body_of(post("/bp-admin/pages/new", cookie, "_csrf=$token&post_title=P&post_status=draft&subtitle=ok&rating=0")?)
+        assert find_text(only_rating, "Rate post 0 (page, P) from 1 to 5.") is .Some(_)
+        assert find_text(only_rating, "at most 20 bytes") is .None
+        assert bloodpress.core.count_posts(bloodpress.core.PostQuery { kind: "page", status: bloodpress.core.ANY_STATUS })? == 0
+        let created: http.Response = post("/bp-admin/pages/new", cookie, "_csrf=$token&post_title=P&post_status=draft&subtitle=ok&rating=4")?
+        assert created.status == 303
+        let id: i64 = edited_id(location_of(created))
+        assert bloodpress.core.post_meta(id, "rating")? == .Some("4") && bloodpress.core.post_meta(id, "subtitle")? == .Some("ok")
+        let update: str = body_of(post("/bp-admin/edit/$id", cookie, "_csrf=$token&post_title=Q&post_status=draft&subtitle=ok&rating=7")?)
+        assert find_text(update, "Rate post $id (page, Q) from 1 to 5.") is .Some(_)
+        assert bloodpress.core.post_meta(id, "rating")? == .Some("4")
+        assert (bloodpress.core.post(id)? ?? fail std.NotFound {}).title == "P"
+    }
+}
+
+test "a refused save announces no content event" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, SubtitleFields, bloodpress.core.ContentEvents.Base, std.Log.Null, RecordedEvents } {
+        set_test_time()
+        seed_site()?
+        start_recording()?
+        let cookie: str = login_as("admin", "correct horse")?
+        let token: str = csrf_for("/bp-admin/posts/new", cookie)?
+        assert post("/bp-admin/posts/new", cookie, "_csrf=$token&post_title=X&post_status=draft&subtitle=${url_encode("over twenty bytes for sure")}")?.status == 422
+        assert take_events()?.is_empty()
+    }
+}

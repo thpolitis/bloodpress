@@ -37,7 +37,8 @@ test "default plugin layers do nothing" {
         assert Routes.answer(PluginRequest { method: "GET", path: "/sitemap.xml" })? is .None
         assert AdminPages.menu().is_empty()
         assert AdminPages.page(AdminRequest { user_id: 1, role: "administrator", method: "GET", slug: "x" })? is .None
-        assert AdminPages.editor_fields(Post {})? == ""
+        assert AdminPages.editor_fields(Post {}, [("subtitle", "x")])? == ""
+        assert AdminPages.check_editor_fields(Post {}, [("subtitle", "x")])?.is_empty()
         AdminPages.save_editor_fields(1, [])?
     }
 }
