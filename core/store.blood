@@ -26,17 +26,24 @@ pub fn post_by_slug(kind: str, slug: str) -> Option<Post> needs { sql.Db } fails
     sql"SELECT ${sql.frag(POST_COLS)} FROM posts WHERE kind = $kind AND slug = $slug AND status = 'publish' ORDER BY published_at DESC LIMIT 1".query_opt<Post>()?
 }
 
-/// Entries matching `q`, newest first.
+/// Entries matching `q`, newest first. A search with words (`search_match`) ranks posts with
+/// every word in the title first, then those with every word in the excerpt, then the rest,
+/// newest first within each group.
 pub fn posts(q: PostQuery) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
-    let filter = post_filter(q)
+    let search = query_search_match(q)
+    let source = post_source(search)
+    let filter = post_filter(q, search)
+    let order = post_order(search)
     let limit = q.limit
     let offset = q.offset
-    sql"SELECT ${sql.frag(POST_COLS)} FROM posts $filter ORDER BY published_at DESC, id DESC LIMIT $limit OFFSET $offset".query_as<Post>()?
+    sql"SELECT ${sql.frag(POST_COLS)} FROM $source $filter ORDER BY $order LIMIT $limit OFFSET $offset".query_as<Post>()?
 }
 
 pub fn count_posts(q: PostQuery) -> i64 needs { sql.Db } fails { sql.Error } {
-    let filter = post_filter(q)
-    sql"SELECT count(*) FROM posts $filter".scalar<i64>()?
+    let search = query_search_match(q)
+    let source = post_source(search)
+    let filter = post_filter(q, search)
+    sql"SELECT count(*) FROM $source $filter".scalar<i64>()?
 }
 
 /// The published entry of `p`'s kind just before (`older`) or after `p` by publication time,
@@ -57,7 +64,22 @@ pub fn posts_by_ids(ids: Vec<i64>) -> Vec<Post> needs { sql.Db } fails { sql.Err
     sql"SELECT ${sql.frag(POST_COLS)} FROM posts WHERE id IN ${sql.list(ids)}".query_as<Post>()?
 }
 
-priv fn post_filter(q: PostQuery) -> sql.Query {
+priv fn query_search_match(q: PostQuery) -> Option<str> {
+    let .Some(s) = q.search else { return .None }
+    search_match(s)
+}
+
+/// The rows a listing reads: `posts`, or with search words (`search` is `search_match` of
+/// `q.search`) only the posts the index matches. Starting from the index hits keeps a selective
+/// search proportional to its hits rather than to the size of the site.
+priv fn post_source(search: Option<str>) -> sql.Query {
+    let .Some(m) = search else { return sql"posts" }
+    sql"(SELECT rowid AS hit FROM post_search WHERE post_search MATCH $m) AS hits JOIN posts ON posts.id = hits.hit"
+}
+
+/// `q` as a WHERE clause. A search without words (`search` is `.None`) falls back to a LIKE over
+/// title and content; one with words is answered by `post_source`.
+priv fn post_filter(q: PostQuery, search: Option<str>) -> sql.Query {
     let kind = q.kind.clone()
     let parts: Vec<sql.Query> = [sql"kind = $kind"]
     if q.status == ANY_STATUS {
@@ -75,7 +97,7 @@ priv fn post_filter(q: PostQuery) -> sql.Query {
     if q.parent_id is .Some(p) {
         parts.push(sql"parent_id = $p")
     }
-    if q.search is .Some(s) {
+    if search is .None && q.search is .Some(s) {
         let pattern = like_pattern(s)
         parts.push(sql"(title LIKE $pattern ESCAPE '\\' OR content LIKE $pattern ESCAPE '\\')")
     }
@@ -83,6 +105,16 @@ priv fn post_filter(q: PostQuery) -> sql.Query {
         parts.push(sql"id NOT IN ${sql.list(q.exclude_ids)}")
     }
     sql.where_all(parts)
+}
+
+priv fn post_order(search: Option<str>) -> sql.Query {
+    let .Some(m) = search else { return sql"published_at DESC, id DESC" }
+    sql"""
+        CASE WHEN id IN (SELECT rowid FROM post_search WHERE title MATCH $m) THEN 0
+            WHEN id IN (SELECT rowid FROM post_search WHERE excerpt MATCH $m) THEN 1
+            ELSE 2 END,
+        published_at DESC, id DESC
+        """
 }
 
 /// `%text%` with LIKE wildcards in `text` escaped by `\`.

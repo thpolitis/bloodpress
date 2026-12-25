@@ -172,3 +172,135 @@ test "every generated match expression is valid FTS5" {
         assert indexed_ids(search_match("near") ?? "")? == [1]
     }
 }
+
+priv fn titles(q: PostQuery) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let found = posts(PostQuery { limit: 100, ..q.clone() })?
+    let out: Vec<str> = []
+    for p in found { out.push(p.title.clone()) }
+    assert count_posts(q)? == out.len().to_i64()
+    out
+}
+
+priv fn search_titles(text: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    titles(PostQuery { search: .Some(text.clone()) })?
+}
+
+priv fn seed_search_posts() needs { sql.Db } fails { sql.Error } {
+    let _ = migrate()?
+    let _ = save_post(Post { published_at: "2026-01-01 10:00:00", ..article(1, "Καφές στην Αθήνα", "<p>Ο ελληνικός καφές.</p>") })?
+    let _ = save_post(Post { published_at: "2026-01-02 10:00:00", ..article(2, "Crème brûlée", "<p>Dessert &amp; café</p>") })?
+    let _ = save_post(Post { published_at: "2026-01-03 10:00:00", ..article(3, "Τσάι", "<p>Τσάι ή καφές;</p>") })?
+    let _ = save_post(Post { published_at: "2026-01-04 10:00:00", ..article(4, "Operators", "<p>NEAR the (end) - \"quoted\" * OR</p>") })?
+}
+
+test "search matches Greek with or without tonos and any case" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        seed_search_posts()?
+        assert search_titles("καφές")? == ["Καφές στην Αθήνα", "Τσάι"]
+        assert search_titles("καφες")? == ["Καφές στην Αθήνα", "Τσάι"]
+        assert search_titles("ΚΑΦΈΣ")? == ["Καφές στην Αθήνα", "Τσάι"]
+        assert search_titles("αθηνα")? == ["Καφές στην Αθήνα"]
+        assert search_titles("Αθήν")? == ["Καφές στην Αθήνα"]
+        assert search_titles("ελληνικος")? == ["Καφές στην Αθήνα"]
+    }
+}
+
+test "search matches accented Latin without accents and back" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        seed_search_posts()?
+        assert search_titles("creme brulee")? == ["Crème brûlée"]
+        assert search_titles("CRÈME")? == ["Crème brûlée"]
+        assert search_titles("cafe")? == ["Crème brûlée"]
+        assert search_titles("café dessert")? == ["Crème brûlée"]
+    }
+}
+
+test "search words must all match" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        seed_search_posts()?
+        assert search_titles("τσάι καφές")? == ["Τσάι"]
+        assert search_titles("καφές αθήνα")? == ["Καφές στην Αθήνα"]
+        assert search_titles("καφές missing")?.is_empty()
+    }
+}
+
+test "search treats quotes, operators and punctuation as text" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        seed_search_posts()?
+        assert search_titles("\"καφές\"")? == ["Καφές στην Αθήνα", "Τσάι"]
+        assert search_titles("(καφές)")? == ["Καφές στην Αθήνα", "Τσάι"]
+        assert search_titles("καφές -αθήνα")? == ["Καφές στην Αθήνα"]
+        assert search_titles("καφές OR τσάι")?.is_empty()
+        assert search_titles("near end")? == ["Operators"]
+        assert search_titles("NEAR(end quoted)")? == ["Operators"]
+        assert search_titles("quoted*")? == ["Operators"]
+        assert search_titles("title:operators")?.is_empty()
+        assert search_titles("^operators")? == ["Operators"]
+    }
+}
+
+test "search input cannot inject SQL or FTS syntax" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        seed_search_posts()?
+        assert search_titles("'); DELETE FROM posts; --")?.is_empty()
+        assert search_titles("\" OR \"\" = \"")? == ["Operators"]
+        assert search_titles("*")? == ["Operators"]
+        assert count_posts(PostQuery {})? == 4
+    }
+}
+
+test "search without words falls back to LIKE" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        seed_search_posts()?
+        assert search_titles("")?.len() == 4
+        assert search_titles("   ")?.is_empty()
+        assert search_titles(";")? == ["Τσάι", "Crème brûlée"]
+        assert search_titles("&")? == ["Crème brûlée"]
+    }
+}
+
+test "search ranks title hits above excerpt hits above body hits" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate()?
+        let _ = save_post(Post { published_at: "2026-01-01 10:00:00", ..article(1, "Old espresso guide", "") })?
+        let _ = save_post(Post { published_at: "2026-01-03 10:00:00", ..article(2, "Newest", "<p>espresso in the body</p>") })?
+        let _ = save_post(Post { published_at: "2026-01-02 10:00:00", excerpt: "An espresso excerpt", ..article(3, "Middle", "") })?
+        let _ = save_post(Post { published_at: "2026-01-04 10:00:00", ..article(4, "Espresso again", "") })?
+        let _ = save_post(Post { published_at: "2026-01-05 10:00:00", ..article(5, "Unrelated", "") })?
+        assert search_titles("espresso")? == ["Espresso again", "Old espresso guide", "Middle", "Newest"]
+        let second = posts(PostQuery { search: .Some("espresso"), limit: 2, offset: 2 })?
+        assert second.len() == 2 && second[0].title == "Middle" && second[1].title == "Newest"
+        assert titles(PostQuery {})?[0] == "Unrelated"
+    }
+}
+
+test "search keeps kind and status filters" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate()?
+        let _ = save_post(article(1, "Published secret", ""))?
+        let _ = save_post(Post { status: "draft", ..article(2, "Draft secret", "") })?
+        let _ = save_post(Post { status: "trash", ..article(3, "Trashed secret", "") })?
+        let _ = save_post(Post { kind: "page", ..article(4, "Page secret", "") })?
+        let _ = save_post(Post { status: "private", ..article(5, "Private secret", "") })?
+        assert search_titles("secret")? == ["Published secret"]
+        assert titles(PostQuery { search: .Some("secret"), status: ANY_STATUS })? == ["Private secret", "Draft secret", "Published secret"]
+        assert titles(PostQuery { search: .Some("secret"), status: "trash" })? == ["Trashed secret"]
+        assert titles(PostQuery { search: .Some("secret"), kind: "page" })? == ["Page secret"]
+        assert titles(PostQuery { search: .Some("secret"), exclude_ids: [1] })?.is_empty()
+    }
+}
+
+test "search follows updates and deletes" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = migrate()?
+        let _ = save_post(article(1, "Before", ""))?
+        assert search_titles("before")? == ["Before"]
+        let _ = save_post(article(1, "After", ""))?
+        assert search_titles("before")?.is_empty()
+        assert search_titles("after")? == ["After"]
+        let _ = save_post(Post { status: "draft", ..article(1, "After", "") })?
+        assert search_titles("after")?.is_empty()
+        delete_post(1)?
+        assert titles(PostQuery { search: .Some("after"), status: ANY_STATUS })?.is_empty()
+    }
+}

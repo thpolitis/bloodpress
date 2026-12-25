@@ -152,6 +152,16 @@ test "posts drop revisions and auto-drafts, map columns and zero dates" {
     }
 }
 
+test "imported posts are searchable" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = imported_fixture()?
+        let found = bloodpress.core.posts(bloodpress.core.PostQuery { search: .Some("world") })?
+        assert found.len() == 1 && found[0].id == 10
+        assert bloodpress.core.count_posts(bloodpress.core.PostQuery { kind: "page", search: .Some("about") })? == 1
+        assert bloodpress.core.count_posts(bloodpress.core.PostQuery { search: .Some("rev"), status: bloodpress.core.ANY_STATUS })? == 0
+    }
+}
+
 test "post meta skips editor keys and unserializes attachment metadata" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         let r = imported_fixture()?
