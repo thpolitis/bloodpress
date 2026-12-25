@@ -13,7 +13,7 @@ bloodpress keeps WordPress's data model and URL semantics: import a WordPress da
 - **Admin** at `/bp-admin`: posts, pages, categories, tags, users, settings and a media library with uploads (JPEG, PNG, GIF, WebP, AVIF, PDF, MP4, MP3; content checked against the extension, WordPress-style file names in `YYYY/MM` folders, image dimensions recorded). Argon2id passwords; imported WordPress hashes (phpass and WordPress 6.8 bcrypt) verify and are upgraded on first login. Hashed session tokens, CSRF tokens on every form, login throttling, roles (administrator, editor, author), strict security headers.
 - **Default theme**: responsive, accessible, light and dark, with a faithful `wpautop` port, Gutenberg block delimiter stripping, featured images with `srcset`, menus and pagination.
 - **Search**: a full-text index over titles, excerpts and post bodies as plain text, matching Greek and accented Latin with or without accents. Titles rank above excerpts above bodies, then newest first. On 4,000 posts a search takes 0.2 to 9 ms against 25 to 95 ms for a `LIKE` scan.
-- **Plugins**: forwarding layers over hook services: `HeadTags`, `ContentFilter` and `Redirects` for rendering, `Routes` to answer their own URLs (any method), raw or as pages rendered inside the site theme, `AdminPages` for admin screens under `/bp-admin/plugins/` and extra post-editor fields, and `migrate_plugin` for their own tables. The core sanitises plugin headers and checks sessions, capabilities and CSRF before a plugin screen runs.
+- **Plugins**: forwarding layers over hook services: `HeadTags`, `ContentFilter` and `Redirects` for rendering, `Routes` to answer their own URLs (any method), raw or as pages rendered inside the site theme, `AdminPages` for admin screens under `/bp-admin/plugins/` and extra post-editor fields, `ContentEvents` to hear every change the admin stores, `PageCache` to cache whole public pages under rules the core enforces, `SearchEngine` to answer or rerank the site search, `ResponseFilter` to rewrite every public response (debug toolbars, timing headers), and `migrate_plugin` for their own tables. The core sanitises plugin headers and checks sessions, capabilities and CSRF before a plugin screen runs.
 
 ## Quick start
 
@@ -33,6 +33,21 @@ printf '%s\n' "$ADMIN_PASSWORD" | ./bloodpress user-add --db site.sqlite --login
 Open `http://127.0.0.1:8080/` for the site and `http://127.0.0.1:8080/bp-admin/` for the admin. `bloodpress --help` lists every option.
 
 Admin uploads are written into the `--uploads` directory. When that directory belongs to another installation (for example a WordPress site still running against the same files), add `--uploads-read-only`: the public site keeps serving the files, while the admin shows uploads as disabled and refuses new ones. A site's `main` can make this the default with `Defaults { uploads_read_only: true }`.
+
+### Upgrading to 0.4
+
+Four hook services join the plugin API: `ContentEvents` (the admin announces every stored change: posts, terms, uploads, settings, users, plugin screens), `PageCache` (whole-page caching of anonymous `GET` and `HEAD` requests, marked with `X-BP-Cache`), `SearchEngine` (the post IDs behind `?s=` and `/search/<query>/`) and `ResponseFilter` (the last step of every public response, after caching). [ARCHITECTURE.md](ARCHITECTURE.md) describes when each one runs and what it guarantees.
+
+A site's `main` must provide their default layers next to the others, or a plugin's layers in their place:
+
+```blood
+bloodpress.core.ContentEvents.Base,
+bloodpress.core.PageCache.Off,
+bloodpress.core.SearchEngine.Fts,
+bloodpress.core.ResponseFilter.Base,
+```
+
+With these defaults the site behaves as in 0.3: no cache, the same search results, unchanged responses. Code calling `bloodpress.admin.handle` or `handle_with` directly must also provide `bloodpress.core.ContentEvents` and `std.Log`, and code using `bloodpress.web.Site` or `bloodpress.web.handle` must provide `bloodpress.core.SearchEngine`. The server now resolves `--uploads` to an absolute path at startup.
 
 ### Upgrading to 0.3
 
