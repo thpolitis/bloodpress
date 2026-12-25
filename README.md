@@ -12,6 +12,7 @@ bloodpress keeps WordPress's data model and URL semantics: import a WordPress da
 - **Public site**: routing driven by `permalink_structure` (all WordPress rewrite tags), `category_base` and `tag_base`, with WordPress's canonical 301s (`?p=`, wrong slug or category, trailing slashes, `_wp_old_slug`, a previous permalink structure). Front page or latest posts, single posts, hierarchical pages, category, tag, author and search archives, RSS 2.0 feeds, robots.txt, static theme assets and uploads with traversal protection.
 - **Admin** at `/bp-admin`: posts, pages, categories, tags, users, settings and a media library with uploads (JPEG, PNG, GIF, WebP, AVIF, PDF, MP4, MP3; content checked against the extension, WordPress-style file names in `YYYY/MM` folders, image dimensions recorded). Argon2id passwords; imported WordPress hashes (phpass and WordPress 6.8 bcrypt) verify and are upgraded on first login. Hashed session tokens, CSRF tokens on every form, login throttling, roles (administrator, editor, author), strict security headers.
 - **Default theme**: responsive, accessible, light and dark, with a faithful `wpautop` port, Gutenberg block delimiter stripping, featured images with `srcset`, menus and pagination.
+- **Search**: a full-text index over titles, excerpts and post bodies as plain text, matching Greek and accented Latin with or without accents. Titles rank above excerpts above bodies, then newest first. On 4,000 posts a search takes 0.2 to 9 ms against 25 to 95 ms for a `LIKE` scan.
 - **Hooks**: `HeadTags`, `ContentFilter` and `Redirects` services that plugins extend with forwarding layers.
 
 ## Quick start
@@ -51,7 +52,7 @@ Put a site's private packages (its theme port, its own `main`, its data) under `
 
 ## Not there yet
 
-Thumbnails and resized image sizes for uploads, comments, multisite, full-text search (search uses `LIKE`), scheduled-post publishing, and ports of popular plugins.
+Thumbnails and resized image sizes for uploads, comments, multisite, scheduled-post publishing, and ports of popular plugins.
 
 ## License
 

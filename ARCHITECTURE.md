@@ -43,6 +43,16 @@ Blood binds a layer's dependencies where the layer is provided, so the program's
 
 The schema mirrors WordPress where it matters: `posts` (posts, pages, attachments, keyed by their WordPress IDs), `post_meta`, `terms` (categories, tags, any taxonomy) with `term_meta` and `post_terms`, `users` with `user_meta`, `options`, `menu_items` and `menu_locations`, plus `sessions`. Meta and option values that were PHP-serialized in WordPress are stored as JSON. The importer copies every table it does not map into `legacy_<table>` (all TEXT) so plugin ports can read their old data.
 
+## Search
+
+`post_search` (schema migration 3) is a contentless FTS5 table keyed by post ID. It holds `search_text` of each post's title, excerpt and content: tags, HTML comments (Gutenberg block delimiters too), `<script>`/`<style>` bodies and shortcode tags are removed, and entities are decoded. Every status and kind is indexed; the listing filters decide what a reader sees, so the public site never finds drafts while the admin searches every status.
+
+- **Maintenance.** `save_post` and `delete_post` update the index in the same transaction as the row. SQL triggers can't strip markup or fold Greek, so they could only index raw HTML. Writes that bypass these functions must call `reindex_search()`, which is idempotent. `migrate()` runs it when posts exist but the index is empty, which covers sites upgrading to migration 3. The importer writes through `save_post`, so imports are indexed as they go.
+- **Accents.** The `unicode61 remove_diacritics 2` tokenizer folds case and Latin accents but not Greek tonos or dialytika (`καφες` doesn't match `καφές`). `search_text` folds the Greek ones in Blood, for indexed text and queries alike. Polytonic Greek (U+1F00 to U+1FFF) is not folded.
+- **Queries.** `search_match` splits input into words with the same rules, quotes each one and joins them with `AND`. The last word becomes a prefix when it has at least two characters, and only the first 8 words and 256 bytes count. User syntax never reaches FTS5, so `"`, `*`, `-`, `OR`, `NEAR` and parentheses are plain text. Input with no words (`%`, `—`) falls back to the old `LIKE` over title and content.
+- **Ranking.** The bsqlite engine has no `bm25()` or `rank`, so results are grouped instead: all words in the title first, then all words in the excerpt, then the rest. Within each group, newest comes first. `posts` and `count_posts` read from the index hits joined to `posts`, so a selective search costs time in proportion to its hits, not to the size of the site.
+- **Cost.** Measured on 4,000 synthetic posts of about 120 words each (in-memory, release build, count plus first page). A word found in nearly every post takes 6.6 ms against 25.6 ms for `LIKE`. Two such words: 8.9 ms against 94 ms. 500 hits: 3.9 ms against 58 ms. One hit or none: 0.2 ms against 63 to 70 ms. Keeping the index costs about 0.15 ms per `save_post` (0.03 ms without it), and reindexing 3,000 posts takes about 0.33 s.
+
 ## Working on bloodpress
 
 - Blood is pre-alpha; the workspace pins the toolchain it was built with. Read the Blood skill docs for the matching release (`skills/blood/SKILL.md` in the Blood repository at that tag).
