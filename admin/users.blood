@@ -157,7 +157,7 @@ priv fn user_new_page(auth: Auth, form: NewUser, errors: Vec<str>, status: u16) 
     page_finish(move b, status)
 }
 
-pub fn user_create(cfg: Config, auth: Auth, f: Fields) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+pub fn user_create(cfg: Config, auth: Auth, f: Fields) -> http.Response needs { sql.Db, bloodpress.core.ContentEvents, std.Log, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if !can(role_of(auth.user), .ManageUsers) { return forbidden() }
     let login: str = clip(f.trimmed("user_login"), 200)
     let email: str = clip(f.trimmed("email"), 200)
@@ -171,6 +171,7 @@ pub fn user_create(cfg: Config, auth: Auth, f: Fields) -> http.Response needs { 
         UserError { message } => return user_new_page(auth, NewUser { login: login.clone(), email: email.clone(), display_name: name.clone(), role: role.clone() }, [message], 422),
         e => fail e,
     }
+    announce(.UsersChanged)
     redirect(admin_url("/users/$id?msg=created"))
 }
 
@@ -210,7 +211,7 @@ priv fn user_edit_page(auth: Auth, user: bloodpress.core.User, notice: str, erro
     page_finish(move b, status)
 }
 
-pub fn user_update(auth: Auth, id: i64, f: Fields) -> http.Response needs { sql.Db } fails { sql.Error } {
+pub fn user_update(auth: Auth, id: i64, f: Fields) -> http.Response needs { sql.Db, bloodpress.core.ContentEvents, std.Log } fails { sql.Error } {
     if !may_edit_user(auth, id) { return forbidden() }
     let .Some(user) = bloodpress.core.user(id)? else { return not_found() }
     let errors: Vec<str> = []
@@ -237,10 +238,11 @@ pub fn user_update(auth: Auth, id: i64, f: Fields) -> http.Response needs { sql.
     if !errors.is_empty() { return user_edit_page(auth, updated, "", errors, 422) }
     bloodpress.core.save_user(updated)?
     if !can(parse_role(role), .AccessAdmin) { end_user_sessions(id)? }
+    announce(.UsersChanged)
     redirect(admin_url("/users/$id?msg=saved"))
 }
 
-pub fn user_password(cfg: Config, auth: Auth, id: i64, f: Fields) -> http.Response needs { sql.Db, std.sys.Random } fails { sql.Error } {
+pub fn user_password(cfg: Config, auth: Auth, id: i64, f: Fields) -> http.Response needs { sql.Db, bloodpress.core.ContentEvents, std.Log, std.sys.Random } fails { sql.Error } {
     if !may_edit_user(auth, id) { return forbidden() }
     let .Some(user) = bloodpress.core.user(id)? else { return not_found() }
     let pass1: str = f.get("pass1")
@@ -253,6 +255,7 @@ pub fn user_password(cfg: Config, auth: Auth, id: i64, f: Fields) -> http.Respon
         UserError { message } => return user_edit_page(auth, user, "", [message], 422),
         e => fail e,
     }
+    announce(.UsersChanged)
     if id == auth.user.id {
         return redirect(admin_url("/login?msg=password"))
     }

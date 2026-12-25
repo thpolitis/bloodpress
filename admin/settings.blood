@@ -67,7 +67,7 @@ pub fn permalink_problem(structure: str) -> Option<str> {
     .None
 }
 
-pub fn settings_save(auth: Auth, f: Fields) -> http.Response needs { sql.Db } fails { sql.Error } {
+pub fn settings_save(auth: Auth, f: Fields) -> http.Response needs { sql.Db, bloodpress.core.ContentEvents, std.Log } fails { sql.Error } {
     if !can(role_of(auth.user), .ManageSettings) { return forbidden() }
     let s: SiteSettings = SiteSettings {
         blogname: clip(f.trimmed("blogname"), 200),
@@ -98,5 +98,6 @@ pub fn settings_save(auth: Auth, f: Fields) -> http.Response needs { sql.Db } fa
     bloodpress.core.set_option("permalink_structure", s.permalink_structure)?
     bloodpress.core.set_option("show_on_front", s.show_on_front)?
     bloodpress.core.set_option("page_on_front", "$front_id")?
+    announce(.OptionsChanged)
     redirect(admin_url("/settings?msg=saved"))
 }

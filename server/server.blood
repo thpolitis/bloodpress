@@ -7,7 +7,7 @@
 ///     .Done(code) => code,
 ///     .Serve(opts) => try {
 ///         provide { sql.sqlite.Open(opts.db, readers: bloodpress.server.DB_READERS) } {
-///             provide { bloodpress.core.HeadTags.Base, bloodpress.core.ContentFilter.Base, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, bloodpress.core.AdminPages.Base, MyTheme } {
+///             provide { bloodpress.core.HeadTags.Base, bloodpress.core.ContentFilter.Base, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, MyTheme } {
 ///                 bloodpress.server.serve(defaults, opts)
 ///             }
 ///         }
@@ -133,9 +133,9 @@ pub fn database_failed(defaults: Defaults, db: str, detail: str) -> u8 needs { s
     1
 }
 
-/// Serves the site until SIGINT or SIGTERM with the database, theme, redirect, plugin route and
-/// plugin admin layers the caller provides (the theme layer brings the head and content hooks it
-/// was provided with); returns the exit status.
+/// Serves the site until SIGINT or SIGTERM with the database, theme, redirect, plugin route,
+/// plugin admin and content event layers the caller provides (the theme layer brings the head and
+/// content hooks it was provided with); returns the exit status.
 pub fn serve(defaults: Defaults, opts: ServeArgs) -> u8 needs {
     std.sys.Host,
     sql.Db,
@@ -143,6 +143,7 @@ pub fn serve(defaults: Defaults, opts: ServeArgs) -> u8 needs {
     bloodpress.core.Redirects,
     bloodpress.core.Routes,
     bloodpress.core.AdminPages,
+    bloodpress.core.ContentEvents,
 } {
     let name = defaults.name
     let .Some(addr) = parse_ipv4(opts.host) else {
@@ -282,6 +283,7 @@ pub layer Server(move admin: bloodpress.admin.Config): http.App needs {
     bloodpress.core.Redirects,
     bloodpress.core.Routes,
     bloodpress.core.AdminPages,
+    bloodpress.core.ContentEvents,
     bloodpress.web.Settings,
     std.sys.Fs,
     std.sys.Clock,

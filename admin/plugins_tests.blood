@@ -90,7 +90,7 @@ test "plugin routes parse slug and subpath" {
 }
 
 test "the menu lists plugin screens each role may open, once, with escaped titles" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, TestAdminPages } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null, TestAdminPages } {
         set_test_time()
         seed_site()?
         assert visible_plugin_menu(.Administrator).len() == 3
@@ -117,7 +117,7 @@ test "the menu lists plugin screens each role may open, once, with escaped title
 }
 
 test "plugin screens render in the admin layout with the request they asked for" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, TestAdminPages } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null, TestAdminPages } {
         set_test_time()
         seed_site()?
         let cookie: str = login_as("admin", "correct horse")?
@@ -143,7 +143,7 @@ test "plugin screens render in the admin layout with the request they asked for"
 }
 
 test "plugin POSTs need the session CSRF token" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, TestAdminPages } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null, TestAdminPages } {
         set_test_time()
         seed_site()?
         let cookie: str = login_as("admin", "correct horse")?
@@ -163,7 +163,7 @@ test "plugin POSTs need the session CSRF token" {
 }
 
 test "unknown plugin screens are 404s and missing capabilities 403s" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, TestAdminPages } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null, TestAdminPages } {
         set_test_time()
         seed_site()?
         let admin: str = login_as("admin", "correct horse")?
@@ -187,7 +187,7 @@ test "unknown plugin screens are 404s and missing capabilities 403s" {
 }
 
 test "plugin redirects outside the admin are refused" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, TestAdminPages } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null, TestAdminPages } {
         set_test_time()
         seed_site()?
         let cookie: str = login_as("admin", "correct horse")?
@@ -205,7 +205,7 @@ test "raw plugin responses skip the layout and keep only safe headers" {
     assert !allowed_raw_header("Content-Disposition", "attachment\r\nX: 1")
     assert !allowed_raw_header("Set-Cookie", "a=b")
     assert !allowed_raw_header("Location", "/bp-admin/")
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, TestAdminPages } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null, TestAdminPages } {
         set_test_time()
         seed_site()?
         let cookie: str = login_as("admin", "correct horse")?

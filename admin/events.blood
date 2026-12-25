@@ -1,0 +1,11 @@
+/// Content events from the admin: every handler that stores a change announces it to
+/// `bloodpress.core.ContentEvents` once the write succeeded.
+namespace bloodpress.admin
+
+/// Hands `change` to `bloodpress.core.ContentEvents` after a stored write. A failing handler is
+/// logged and otherwise ignored: the write already succeeded and the answer must say so.
+priv fn announce(change: bloodpress.core.ContentChange) needs { bloodpress.core.ContentEvents, std.Log } {
+    bloodpress.core.ContentEvents.changed(change) catch {
+        e => std.Log.error("bloodpress.admin: a content event handler failed on ${std.text.show(change)}: ${std.text.show(e)}"),
+    }
+}

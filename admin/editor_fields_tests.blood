@@ -16,7 +16,7 @@ priv layer SubtitleFields: bloodpress.core.AdminPages needs { bloodpress.core.Ad
 }
 
 test "plugin editor fields render inside the post form and are saved with it" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, SubtitleFields } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null, SubtitleFields } {
         set_test_time()
         seed_site()?
         let cookie: str = login_as("admin", "correct horse")?
@@ -40,7 +40,7 @@ test "plugin editor fields render inside the post form and are saved with it" {
 }
 
 test "editor fields are not saved when the form fails validation or CSRF" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, SubtitleFields } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null, SubtitleFields } {
         set_test_time()
         seed_site()?
         let cookie: str = login_as("admin", "correct horse")?

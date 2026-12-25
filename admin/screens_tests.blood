@@ -1,7 +1,7 @@
 namespace bloodpress.admin
 
 test "every admin screen renders for an administrator" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null } {
         set_test_time()
         seed_site()?
         let page_id: i64 = bloodpress.core.save_post(bloodpress.core.Post { kind: "page", title: "About", slug: "about", status: "publish" })?
@@ -25,7 +25,7 @@ test "every admin screen renders for an administrator" {
 }
 
 test "values are HTML-escaped everywhere they are shown" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null } {
         set_test_time()
         seed_site()?
         let _ = bloodpress.core.save_post(bloodpress.core.Post { title: "<script>alert(1)</script>", slug: "x\"><img src=x onerror=alert(1)>", status: "draft", content: "</textarea><script>bad()</script>" })?
@@ -45,7 +45,7 @@ test "values are HTML-escaped everywhere they are shown" {
 }
 
 test "the editor validates input and keeps what was typed" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null } {
         set_test_time()
         seed_site()?
         let cookie: str = login_as("admin", "correct horse")?
@@ -64,7 +64,7 @@ test "the editor validates input and keeps what was typed" {
 }
 
 test "slugs are unique per kind and future dates schedule" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null } {
         set_test_time()
         seed_site()?
         let att: i64 = bloodpress.core.save_post(bloodpress.core.Post { kind: "attachment", status: "inherit", title: "Pic", mime_type: "image/jpeg" })?
@@ -86,7 +86,7 @@ test "slugs are unique per kind and future dates schedule" {
 }
 
 test "pages take a parent, template and order without cycles" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null } {
         set_test_time()
         seed_site()?
         let cookie: str = login_as("eddie", "correct horse")?
@@ -104,7 +104,7 @@ test "pages take a parent, template and order without cycles" {
 }
 
 test "categories and tags can be created, edited and deleted" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null } {
         set_test_time()
         seed_site()?
         let cookie: str = login_as("eddie", "correct horse")?
@@ -133,7 +133,7 @@ test "categories and tags can be created, edited and deleted" {
 }
 
 test "users can be created, edited and protected from lockout" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null } {
         set_test_time()
         seed_site()?
         let cookie: str = login_as("admin", "correct horse")?
@@ -161,7 +161,7 @@ test "users can be created, edited and protected from lockout" {
 }
 
 test "administrators keep their own role and other users edit only themselves" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null } {
         set_test_time()
         seed_site()?
         let _ = insert_user(NewUser { login: "second", email: "s@example.com", display_name: "Second", password: "correct horse", role: "administrator" }, TEST_HASH)?
@@ -193,7 +193,7 @@ test "administrators keep their own role and other users edit only themselves" {
 }
 
 test "settings are validated before they are stored" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null } {
         set_test_time()
         seed_site()?
         let front: i64 = bloodpress.core.save_post(bloodpress.core.Post { kind: "page", title: "Home", slug: "home", status: "publish" })?
@@ -231,7 +231,7 @@ test "permalink structures and upload paths are checked" {
 }
 
 test "the media library lists attachments with safe thumbnails" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null } {
         set_test_time()
         seed_site()?
         let good: i64 = bloodpress.core.save_post(bloodpress.core.Post { kind: "attachment", status: "inherit", title: "Beach", mime_type: "image/jpeg", published_at: "2026-01-01 00:00:00" })?
@@ -247,7 +247,7 @@ test "the media library lists attachments with safe thumbnails" {
 }
 
 test "CLI helpers validate and hash" {
-    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base } {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null } {
         set_test_time()
         let _ = bloodpress.core.migrate()?
         let bad_role: bool = try { let _ = insert_user(NewUser { login: "root", email: "", display_name: "", password: "long enough", role: "god" }, TEST_HASH)?; false } catch { UserError { .. } => true, e => fail e }

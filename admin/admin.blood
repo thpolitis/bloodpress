@@ -33,13 +33,14 @@ pub enum Route {
 }
 
 /// Answers a request under `PREFIX` with the default `Config`.
-pub fn handle(req: http.Request) -> http.Response needs { sql.Db, bloodpress.core.AdminPages, std.sys.Clock, std.sys.Random } {
+pub fn handle(req: http.Request) -> http.Response needs { sql.Db, bloodpress.core.AdminPages, bloodpress.core.ContentEvents, std.Log, std.sys.Clock, std.sys.Random } {
     handle_with(Config {}, req)
 }
 
 /// Answers a request under `PREFIX` with `cfg`. Database and entropy failures answer a generic
-/// 500 page; nothing about the failure reaches the client.
-pub fn handle_with(cfg: Config, req: http.Request) -> http.Response needs { sql.Db, bloodpress.core.AdminPages, std.sys.Clock, std.sys.Random } {
+/// 500 page; nothing about the failure reaches the client. Every successful change is announced
+/// to `bloodpress.core.ContentEvents` after it is stored.
+pub fn handle_with(cfg: Config, req: http.Request) -> http.Response needs { sql.Db, bloodpress.core.AdminPages, bloodpress.core.ContentEvents, std.Log, std.sys.Clock, std.sys.Random } {
     try {
         dispatch(cfg, req)?
     } catch {
@@ -120,7 +121,7 @@ priv fn plugin_route(segments: Vec<str>, trailing_slash: bool) -> Route {
 }
 
 priv fn dispatch(cfg: Config, req: http.Request) -> http.Response
-    needs { sql.Db, bloodpress.core.AdminPages, std.sys.Clock, std.sys.Random }
+    needs { sql.Db, bloodpress.core.AdminPages, bloodpress.core.ContentEvents, std.Log, std.sys.Clock, std.sys.Random }
     fails { sql.Error, NoEntropy, HashFailure }
 {
     let method: http.Method = req.method()
@@ -173,7 +174,7 @@ priv fn get_route(cfg: Config, req: http.Request, auth: Auth, route: Route) -> h
 }
 
 priv fn post_route(cfg: Config, req: http.Request, auth: Auth, route: Route, f: Fields) -> http.Response
-    needs { sql.Db, bloodpress.core.AdminPages, std.sys.Clock, std.sys.Random }
+    needs { sql.Db, bloodpress.core.AdminPages, bloodpress.core.ContentEvents, std.Log, std.sys.Clock, std.sys.Random }
     fails { sql.Error }
 {
     match route {
@@ -191,7 +192,11 @@ priv fn post_route(cfg: Config, req: http.Request, auth: Auth, route: Route, f: 
         .UserPassword { id } => user_password(cfg, auth, id, f)?,
         .Settings => settings_save(auth, f)?,
         .MediaUpload => message_page(501, "Uploads unavailable", "This admin was started without file access, so it cannot store uploads."),
-        .Plugin { slug, subpath } => plugin_screen(req, auth, slug, subpath, f)?,
+        .Plugin { slug, subpath } => {
+            let answer: http.Response = plugin_screen(req, auth, slug, subpath, f)?
+            if answer.status < 400 { announce(.PluginChanged { slug: slug.clone() }) }
+            answer
+        },
         _ => with_security_headers(http.Response.wrong_method("GET, HEAD")),
     }
 }

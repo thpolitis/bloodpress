@@ -1,0 +1,278 @@
+namespace bloodpress.admin
+
+/// Records every content event as a line of `test_events`, in order, then forwards it.
+priv layer RecordedEvents: bloodpress.core.ContentEvents needs { bloodpress.core.ContentEvents, sql.Db } {
+    fn changed(change: bloodpress.core.ContentChange) fails { sql.Error } {
+        bloodpress.core.ContentEvents.changed(change)?
+        let line: str = event_line(change)
+        let _ = sql"INSERT INTO test_events (line) VALUES ($line)".exec()?
+    }
+}
+
+/// A handler that fails on every event.
+priv layer FailingEvents: bloodpress.core.ContentEvents {
+    fn changed(change: bloodpress.core.ContentChange) fails { sql.Error } {
+        fail sql.Error.Usage
+    }
+}
+
+/// Appends every log message to `lines`.
+priv layer RecordedLog(lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.Log {
+    fn enabled(level: std.log.Level, _target: str) -> bool {
+        true
+    }
+
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        std.sync.Shared.with_mutex(lines, { mut all => all.push(msg.clone()) })
+    }
+
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+/// A plugin screen `notes` (editors and up) that stores `note` on `POST /save`, refuses a blank
+/// one with `422`, and knows no other subpath.
+priv layer NotesScreen: bloodpress.core.AdminPages needs { bloodpress.core.AdminPages, sql.Db } {
+    fn menu() -> Vec<bloodpress.core.AdminMenuItem> {
+        let items: Vec<bloodpress.core.AdminMenuItem> = bloodpress.core.AdminPages.menu()
+        items.push(bloodpress.core.AdminMenuItem { slug: "notes", title: "Notes", capability: .EditOthersPosts })
+        items
+    }
+
+    fn page(req: bloodpress.core.AdminRequest) -> Option<bloodpress.core.AdminPage> fails { sql.Error } {
+        if req.slug != "notes" { return bloodpress.core.AdminPages.page(req)? }
+        if req.subpath == "/" { return .Some(bloodpress.core.AdminPage { body_html: "<p>notes</p>" }) }
+        if req.subpath == "/save" && req.method == "POST" {
+            let note: str = http.Form.get_cloned(req.fields, "note") ?? ""
+            if note.is_empty() { return .Some(bloodpress.core.AdminPage { status: 422, body_html: "<p>empty</p>" }) }
+            bloodpress.core.set_option("test_note", note)?
+            return .Some(bloodpress.core.AdminPage { redirect: "${req.base_path}?msg=saved" })
+        }
+        .None
+    }
+    ..
+}
+
+/// `change` as one comparable line: its variant name and fields separated by spaces.
+priv fn event_line(change: bloodpress.core.ContentChange) -> str {
+    match change {
+        .PostSaved { id, post_type } => "PostSaved $id $post_type",
+        .PostDeleted { id, post_type } => "PostDeleted $id $post_type",
+        .TermsChanged => "TermsChanged",
+        .MediaUploaded { attachment_id, path, url, mime } => "MediaUploaded $attachment_id $path $url $mime",
+        .OptionsChanged => "OptionsChanged",
+        .UsersChanged => "UsersChanged",
+        .PluginChanged { slug } => "PluginChanged $slug",
+    }
+}
+
+@derive(sql.Row)
+priv struct EventLine {
+    priv line: str
+}
+
+priv fn start_recording() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"CREATE TABLE test_events (seq INTEGER PRIMARY KEY, line TEXT NOT NULL)".exec()?
+}
+
+/// The lines recorded since the last call, oldest first; clears them.
+priv fn take_events() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<EventLine> = sql"SELECT line FROM test_events ORDER BY seq".query_as<EventLine>()?
+    let _ = sql"DELETE FROM test_events".exec()?
+    let out: Vec<str> = []
+    for r in rows { out.push(r.line.clone()) }
+    out
+}
+
+test "saving, trashing, restoring and deleting posts announce the entry" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null, RecordedEvents } {
+        set_test_time()
+        seed_site()?
+        start_recording()?
+        let cookie: str = login_as("admin", "correct horse")?
+        let token: str = csrf_for("/bp-admin/posts/new", cookie)?
+        assert take_events()?.is_empty()
+
+        let created: http.Response = post("/bp-admin/posts/new", cookie, "_csrf=$token&post_title=Hello&post_status=publish&tags_input=${url_encode("καφές, news")}")?
+        assert created.status == 303
+        let id: i64 = edited_id(location_of(created))
+        assert take_events()? == ["TermsChanged", "PostSaved $id post"]
+
+        assert post("/bp-admin/edit/$id", cookie, "_csrf=$token&post_title=Hello+again&post_status=draft&tags_input=news")?.status == 303
+        assert take_events()? == ["PostSaved $id post"]
+
+        assert post("/bp-admin/edit/$id", cookie, "_csrf=$token&post_title=Bad&post_status=bogus")?.status == 422
+        assert post("/bp-admin/edit/$id", cookie, "post_title=Forged&post_status=draft")?.status == 403
+        assert post("/bp-admin/edit/9999", cookie, "_csrf=$token&post_title=Nobody&post_status=draft")?.status == 404
+        assert post("/bp-admin/edit/$id/delete", cookie, "_csrf=$token")?.status == 409
+        assert post("/bp-admin/edit/$id/restore", cookie, "_csrf=$token")?.status == 303
+        assert take_events()?.is_empty()
+
+        assert post("/bp-admin/edit/$id/trash", cookie, "_csrf=$token")?.status == 303
+        assert take_events()? == ["PostDeleted $id post"]
+        assert post("/bp-admin/edit/$id/trash", cookie, "_csrf=$token")?.status == 303
+        assert take_events()?.is_empty()
+        assert post("/bp-admin/edit/$id/restore", cookie, "_csrf=$token")?.status == 303
+        assert take_events()? == ["PostSaved $id post"]
+        assert post("/bp-admin/edit/$id/trash", cookie, "_csrf=$token")?.status == 303
+        assert post("/bp-admin/edit/$id/delete", cookie, "_csrf=$token")?.status == 303
+        assert take_events()? == ["PostDeleted $id post", "PostDeleted $id post"]
+        assert post("/bp-admin/edit/$id/delete", cookie, "_csrf=$token")?.status == 404
+        assert take_events()?.is_empty()
+
+        let page: http.Response = post("/bp-admin/pages/new", cookie, "_csrf=$token&post_title=About&post_status=publish")?
+        assert page.status == 303
+        assert take_events()? == ["PostSaved ${edited_id(location_of(page))} page"]
+    }
+}
+
+test "an author's refused writes announce nothing" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null, RecordedEvents } {
+        set_test_time()
+        seed_site()?
+        start_recording()?
+        let admin: str = login_as("admin", "correct horse")?
+        let admin_token: str = csrf_for("/bp-admin/posts/new", admin)?
+        let theirs: i64 = edited_id(location_of(post("/bp-admin/posts/new", admin, "_csrf=$admin_token&post_title=Theirs&post_status=publish")?))
+        let _ = take_events()?
+        let author: str = login_as("autumn", "correct horse")?
+        let token: str = csrf_for("/bp-admin/posts/new", author)?
+        assert post("/bp-admin/edit/$theirs", author, "_csrf=$token&post_title=Mine&post_status=draft")?.status == 403
+        assert post("/bp-admin/edit/$theirs/trash", author, "_csrf=$token")?.status == 403
+        assert post("/bp-admin/settings", author, "_csrf=$token&blogname=Mine&posts_per_page=5&permalink_structure=%2F%25postname%25%2F&show_on_front=posts&page_on_front=0")?.status == 403
+        assert post("/bp-admin/categories", author, "_csrf=$token&name=Mine")?.status == 403
+        assert post("/bp-admin/users/new", author, "_csrf=$token&user_login=mine&pass1=long+enough+pass&pass2=long+enough+pass&role=author")?.status == 403
+        assert post("/bp-admin/posts/new", author, "_csrf=$token&post_title=Published&post_status=publish")?.status == 303
+        let events: Vec<str> = take_events()?
+        assert events.len() == 1 && events[0].starts_with("PostSaved ") && events[0].ends_with(" post")
+    }
+}
+
+test "terms, settings and users announce their changes only when they are stored" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null, RecordedEvents } {
+        set_test_time()
+        seed_site()?
+        start_recording()?
+        let cookie: str = login_as("admin", "correct horse")?
+        let token: str = csrf_for("/bp-admin/categories", cookie)?
+
+        assert post("/bp-admin/categories", cookie, "_csrf=$token&name=")?.status == 422
+        assert take_events()?.is_empty()
+        assert post("/bp-admin/categories", cookie, "_csrf=$token&name=News")?.status == 303
+        assert take_events()? == ["TermsChanged"]
+        let news: bloodpress.core.Term = bloodpress.core.term_by_slug("category", "news")? ?? fail std.NotFound {}
+        assert post("/bp-admin/categories", cookie, "_csrf=$token&name=News")?.status == 422
+        assert post("/bp-admin/terms/${news.id}", cookie, "_csrf=$token&name=")?.status == 422
+        assert take_events()?.is_empty()
+        assert post("/bp-admin/terms/${news.id}", cookie, "_csrf=$token&name=World+news&slug=news")?.status == 303
+        assert take_events()? == ["TermsChanged"]
+        bloodpress.core.set_option("default_category", "${news.id}")?
+        assert post("/bp-admin/terms/${news.id}/delete", cookie, "_csrf=$token")?.status == 409
+        assert take_events()?.is_empty()
+        bloodpress.core.set_option("default_category", "0")?
+        assert post("/bp-admin/terms/${news.id}/delete", cookie, "_csrf=$token")?.status == 303
+        assert take_events()? == ["TermsChanged"]
+        assert post("/bp-admin/terms/${news.id}/delete", cookie, "_csrf=$token")?.status == 404
+        assert take_events()?.is_empty()
+
+        let settings: str = "_csrf=$token&blogname=Example+Daily&blogdescription=&permalink_structure=%2F%25postname%25%2F&show_on_front=posts&page_on_front=0"
+        assert post("/bp-admin/settings", cookie, "$settings&posts_per_page=0")?.status == 422
+        assert take_events()?.is_empty()
+        assert post("/bp-admin/settings", cookie, "$settings&posts_per_page=5")?.status == 303
+        assert take_events()? == ["OptionsChanged"]
+
+        let new_user: str = "_csrf=$token&user_login=writer&email=w%40example.com&display_name=W&role=author"
+        assert post("/bp-admin/users/new", cookie, "$new_user&pass1=long+enough+pass&pass2=different+pass")?.status == 422
+        assert post("/bp-admin/users/new", cookie, "$new_user&pass1=short&pass2=short")?.status == 422
+        assert take_events()?.is_empty()
+        let created: http.Response = post("/bp-admin/users/new", cookie, "$new_user&pass1=long+enough+pass&pass2=long+enough+pass")?
+        assert created.status == 303
+        assert take_events()? == ["UsersChanged"]
+        let writer: i64 = (bloodpress.core.user_by_login("writer")? ?? fail std.NotFound {}).id
+        assert post("/bp-admin/users/$writer", cookie, "_csrf=$token&display_name=W&email=not-an-email")?.status == 422
+        assert take_events()?.is_empty()
+        assert post("/bp-admin/users/$writer", cookie, "_csrf=$token&display_name=Writer&email=w%40example.com&role=editor")?.status == 303
+        assert take_events()? == ["UsersChanged"]
+        assert post("/bp-admin/users/$writer/password", cookie, "_csrf=$token&pass1=another+long+pass&pass2=mismatch")?.status == 422
+        assert take_events()?.is_empty()
+        assert post("/bp-admin/users/$writer/password", cookie, "_csrf=$token&pass1=another+long+pass&pass2=another+long+pass")?.status == 303
+        assert take_events()? == ["UsersChanged"]
+        let me: i64 = (bloodpress.core.user_by_login("admin")? ?? fail std.NotFound {}).id
+        assert post("/bp-admin/users/$me/password", cookie, "_csrf=$token&current_pass=wrong&pass1=another+long+pass&pass2=another+long+pass")?.status == 422
+        assert take_events()?.is_empty()
+    }
+}
+
+test "plugin screens announce accepted POSTs, never GETs, refusals or failures" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, NotesScreen, bloodpress.core.ContentEvents.Base, std.Log.Null, RecordedEvents } {
+        set_test_time()
+        seed_site()?
+        start_recording()?
+        let cookie: str = login_as("eddie", "correct horse")?
+        let token: str = csrf_for("/bp-admin/posts/new", cookie)?
+        assert get("/bp-admin/plugins/notes", cookie)?.status == 200
+        assert post("/bp-admin/plugins/notes/save", cookie, "_csrf=$token&note=")?.status == 422
+        assert post("/bp-admin/plugins/notes/elsewhere", cookie, "_csrf=$token&note=x")?.status == 404
+        assert post("/bp-admin/plugins/missing/save", cookie, "_csrf=$token&note=x")?.status == 404
+        assert post("/bp-admin/plugins/notes/save", cookie, "note=forged")?.status == 403
+        assert take_events()?.is_empty()
+        assert post("/bp-admin/plugins/notes/save", cookie, "_csrf=$token&note=hello")?.status == 303
+        assert take_events()? == ["PluginChanged notes"]
+        let author: str = login_as("autumn", "correct horse")?
+        let author_token: str = csrf_for("/bp-admin/posts/new", author)?
+        assert post("/bp-admin/plugins/notes/save", author, "_csrf=$author_token&note=sneaky")?.status == 403
+        assert take_events()?.is_empty()
+        assert bloodpress.core.option("test_note")? == .Some("hello")
+    }
+}
+
+test "an upload announces the stored file, its URL and type; a refused one announces nothing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bp-events")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, bloodpress.core.ContentEvents.Base, std.Log.Null, RecordedEvents } {
+            set_test_time()
+            seed_site()?
+            start_recording()?
+            bloodpress.core.set_option("siteurl", "http://example.com")?
+            let cfg: Config = upload_config(tmp.path())
+            let cookie: str = login_as("autumn", "correct horse")?
+            let token: str = csrf_for("/bp-admin/media", cookie)?
+            assert send_upload(cfg, cookie, upload_body(token, "notes.txt", b"plain text", ""))?.status == 415
+            assert send_upload(cfg, cookie, upload_body(token, "fake.png", b"not a png at all", ""))?.status == 415
+            assert send_upload(cfg, cookie, upload_body("", "cup.png", tiny_png(2, 2), ""))?.status == 403
+            assert take_events()?.is_empty()
+            assert send_upload(cfg, cookie, upload_body(token, "Cup.png", tiny_png(2, 2), ""))?.status == 303
+            let (attachment, file) = latest_attachment()?
+            assert file == "2026/12/cup.png"
+            assert take_events()? == ["MediaUploaded ${attachment.id} ${std.path.join(tmp.path(), file)} http://example.com/wp-content/uploads/2026/12/cup.png image/png"]
+        }
+    }
+}
+
+test "a failing event handler is logged and the stored change still succeeds" {
+    let lines = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move lines)
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, CountingRandom, bloodpress.core.AdminPages.Base, FailingEvents, RecordedLog(lines) } {
+        set_test_time()
+        seed_site()?
+        let cookie: str = login_as("admin", "correct horse")?
+        let token: str = csrf_for("/bp-admin/posts/new", cookie)?
+        let created: http.Response = post("/bp-admin/posts/new", cookie, "_csrf=$token&post_title=Still+saved&post_status=publish")?
+        assert created.status == 303
+        let id: i64 = edited_id(location_of(created))
+        assert (bloodpress.core.post(id)? ?? fail std.NotFound {}).title == "Still saved"
+        assert post("/bp-admin/settings", cookie, "_csrf=$token&blogname=Kept&blogdescription=&posts_per_page=5&permalink_structure=%2F%25postname%25%2F&show_on_front=posts&page_on_front=0")?.status == 303
+        assert bloodpress.core.option("blogname")? == .Some("Kept")
+    }
+    let logged: Vec<str> = std.sync.Shared.with_mutex(lines, { mut all => all.clone() })
+    assert logged.len() == 2
+    assert logged[0].starts_with("bloodpress.admin: a content event handler failed on ")
+    assert logged[0].contains("PostSaved")
+    assert logged[1].contains("OptionsChanged")
+}

@@ -240,8 +240,9 @@ pub fn site_zone() -> Zone needs { sql.Db } fails { sql.Error } {
 }
 
 /// Validates and stores the editor form; `id` 0 creates an entry of `new_kind`. After a successful
-/// save every submitted field goes to `AdminPages.save_editor_fields`.
-pub fn post_save(auth: Auth, new_kind: str, id: i64, f: Fields) -> http.Response needs { sql.Db, bloodpress.core.AdminPages, std.sys.Clock } fails { sql.Error } {
+/// save every submitted field goes to `AdminPages.save_editor_fields`, then `ContentEvents` hears
+/// `PostSaved`, preceded by `TermsChanged` when the save created tags.
+pub fn post_save(auth: Auth, new_kind: str, id: i64, f: Fields) -> http.Response needs { sql.Db, bloodpress.core.AdminPages, bloodpress.core.ContentEvents, std.Log, std.sys.Clock } fails { sql.Error } {
     let base: bloodpress.core.Post = if id == 0 {
         if !can_create(auth.user, new_kind) { return forbidden() }
         bloodpress.core.Post { kind: new_kind.clone(), author_id: auth.user.id }
@@ -345,13 +346,14 @@ pub fn post_save(auth: Auth, new_kind: str, id: i64, f: Fields) -> http.Response
     }
     let unique: str = unique_slug(base.kind, slug, base.id, now)?
     let saved_id: i64 = bloodpress.core.save_post(bloodpress.core.Post { slug: unique, ..updated })?
+    let created_tags: bool = false
     if base.kind == "post" {
         if category_ids.is_empty() {
             let fallback: i64 = (parse_id(bloodpress.core.option("default_category")? ?? "") ?? 0)
             if fallback > 0 && bloodpress.core.term(fallback)? is .Some(t) && t.taxonomy == "category" { category_ids.push(fallback) }
         }
         bloodpress.core.set_post_terms(saved_id, "category", category_ids)?
-        bloodpress.core.set_post_terms(saved_id, "post_tag", resolve_tags(tags)?)?
+        bloodpress.core.set_post_terms(saved_id, "post_tag", resolve_tags(tags, mut created_tags)?)?
     } else if template.is_empty() || template == "default" {
         bloodpress.core.delete_post_meta(saved_id, TEMPLATE_META)?
     } else {
@@ -364,6 +366,8 @@ pub fn post_save(auth: Auth, new_kind: str, id: i64, f: Fields) -> http.Response
     }
     bloodpress.core.recount_terms()?
     bloodpress.core.AdminPages.save_editor_fields(saved_id, f.pairs)?
+    if created_tags { announce(.TermsChanged) }
+    announce(.PostSaved { id: saved_id, post_type: base.kind.clone() })
     redirect(admin_url("/edit/$saved_id?msg=${if id == 0 { "created" } else { "saved" }}"))
 }
 
@@ -378,8 +382,9 @@ pub fn unique_slug(kind: str, slug: str, self_id: i64, now: i64) -> str needs { 
     "$slug-$now"
 }
 
-/// Tag ids for the comma-separated `names`, creating tags that do not exist yet.
-priv fn resolve_tags(names: str) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+/// Tag ids for the comma-separated `names`, creating tags that do not exist yet; sets `created`
+/// when it made one.
+priv fn resolve_tags(names: str, mut created: bool) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
     let ids: Vec<i64> = []
     for raw in names.split(",") {
         if ids.len() >= MAX_TAGS { break }
@@ -390,6 +395,7 @@ priv fn resolve_tags(names: str) -> Vec<i64> needs { sql.Db } fails { sql.Error 
         let id: i64 = if bloodpress.core.term_by_slug("post_tag", slug)? is .Some(t) {
             t.id
         } else {
+            created = true
             bloodpress.core.save_term(bloodpress.core.Term { taxonomy: "post_tag", slug: slug.clone(), name: name.clone() })?
         }
         if !ids.contains(id) { ids.push(id) }
@@ -423,7 +429,7 @@ priv fn is_safe_template(name: str) -> bool {
 }
 
 /// Moves an entry to the trash, remembering its status for restore.
-pub fn post_trash(auth: Auth, id: i64) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn post_trash(auth: Auth, id: i64) -> http.Response needs { sql.Db, bloodpress.core.ContentEvents, std.Log, std.sys.Clock } fails { sql.Error } {
     let .Some(post) = bloodpress.core.post(id)? else { return not_found() }
     if !can_edit_post(auth.user, post) { return forbidden() }
     if post.status != "trash" {
@@ -431,12 +437,13 @@ pub fn post_trash(auth: Auth, id: i64) -> http.Response needs { sql.Db, std.sys.
         bloodpress.core.set_post_meta(id, TRASH_TIME_META, "${now_epoch()}")?
         bloodpress.core.save_post(bloodpress.core.Post { status: "trash", ..post.clone() })?
         bloodpress.core.recount_terms()?
+        announce(.PostDeleted { id, post_type: post.kind.clone() })
     }
     redirect("${list_path(post.kind)}?post_status=trash&msg=trashed")
 }
 
 /// Takes an entry out of the trash, back to the status it had (draft when unknown).
-pub fn post_restore(auth: Auth, id: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+pub fn post_restore(auth: Auth, id: i64) -> http.Response needs { sql.Db, bloodpress.core.ContentEvents, std.Log } fails { sql.Error } {
     let .Some(post) = bloodpress.core.post(id)? else { return not_found() }
     if !can_edit_post(auth.user, post) { return forbidden() }
     if post.status == "trash" {
@@ -447,12 +454,13 @@ pub fn post_restore(auth: Auth, id: i64) -> http.Response needs { sql.Db } fails
         bloodpress.core.delete_post_meta(id, TRASH_STATUS_META)?
         bloodpress.core.delete_post_meta(id, TRASH_TIME_META)?
         bloodpress.core.recount_terms()?
+        announce(.PostSaved { id, post_type: post.kind.clone() })
     }
     redirect(admin_url("/edit/$id?msg=restored"))
 }
 
 /// Deletes a trashed entry with its meta and term links.
-pub fn post_delete(auth: Auth, id: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+pub fn post_delete(auth: Auth, id: i64) -> http.Response needs { sql.Db, bloodpress.core.ContentEvents, std.Log } fails { sql.Error } {
     let .Some(post) = bloodpress.core.post(id)? else { return not_found() }
     if !can_edit_post(auth.user, post) { return forbidden() }
     if post.status != "trash" {
@@ -460,5 +468,6 @@ pub fn post_delete(auth: Auth, id: i64) -> http.Response needs { sql.Db } fails 
     }
     bloodpress.core.delete_post(id)?
     bloodpress.core.recount_terms()?
+    announce(.PostDeleted { id, post_type: post.kind.clone() })
     redirect("${list_path(post.kind)}?post_status=trash&msg=deleted")
 }

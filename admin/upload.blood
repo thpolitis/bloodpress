@@ -104,8 +104,9 @@ pub fn format_size(bytes: u64) -> str {
 }
 
 /// `handle_with` plus media uploads, which write under `cfg.uploads_dir` and so need the file
-/// system. The server sends every admin request here.
-pub fn handle_with_uploads(cfg: Config, req: http.Request) -> http.Response needs { sql.Db, bloodpress.core.AdminPages, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+/// system. The server sends every admin request here. A stored upload is announced to
+/// `bloodpress.core.ContentEvents` as `MediaUploaded`.
+pub fn handle_with_uploads(cfg: Config, req: http.Request) -> http.Response needs { sql.Db, bloodpress.core.AdminPages, bloodpress.core.ContentEvents, std.Log, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     if !(req.method() is .Post) || route_of(request_path(req)) != .MediaUpload { return handle_with(cfg, req) }
     try {
         upload_submit(cfg, req)?
@@ -138,7 +139,7 @@ pub fn upload_form_into(mut b: http.HtmlBuf, cfg: Config, auth: Auth) {
 }
 
 /// Validates and stores one upload, then redirects to the library.
-priv fn upload_submit(cfg: Config, req: http.Request) -> http.Response needs { sql.Db, bloodpress.core.AdminPages, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+priv fn upload_submit(cfg: Config, req: http.Request) -> http.Response needs { sql.Db, bloodpress.core.AdminPages, bloodpress.core.ContentEvents, std.Log, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
     let .Some(signed_in) = current_auth(req)? else { return forbidden() }
     let auth: Auth = with_plugin_menu(signed_in)
     if !can(role_of(auth.user), .UploadFiles) { return forbidden() }
@@ -172,27 +173,33 @@ priv fn upload_submit(cfg: Config, req: http.Request) -> http.Response needs { s
         .Ok(r) => r,
         .Err(e) => return upload_refused(cfg, auth, 500, e.message)?,
     }
+    let guid: str = attachment_guid(cfg, relative)?
     let upload: NewAttachment = NewAttachment {
         relative: relative.clone(),
-        mime,
+        guid: guid.clone(),
+        mime: mime.clone(),
         title: upload_title(original, name),
         alt: clip(multipart_text(parts, ALT_FIELD).trim(), MAX_ALT_BYTES),
         size,
         bytes: parts[at].data.len(),
         slug_source: name.stem.clone(),
     }
-    let _ = record_attachment(cfg, auth, upload, now, local) catch {
+    let path: str = std.path.join(cfg.uploads_dir, relative)
+    let attachment_id: i64 = record_attachment(auth, upload, now, local) catch {
         e => {
-            std.sys.Fs.remove(std.path.join(cfg.uploads_dir, relative)) ?? ()
+            std.sys.Fs.remove(path) ?? ()
             fail e
         },
     }
+    announce(.MediaUploaded { attachment_id, path, url: guid, mime })
     redirect(admin_url("/media?msg=$UPLOADED_MSG"))
 }
 
 /// What `record_attachment` stores for one upload.
 priv struct NewAttachment {
     priv relative: str
+    /// The permanent URL (`attachment_guid`).
+    priv guid: str
     priv mime: str
     priv title: str
     priv alt: str
@@ -202,7 +209,7 @@ priv struct NewAttachment {
 }
 
 /// Creates the attachment post and its meta in one transaction; returns its id.
-priv fn record_attachment(cfg: Config, auth: Auth, a: NewAttachment, now: i64, local: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+priv fn record_attachment(auth: Auth, a: NewAttachment, now: i64, local: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     sql.tx_write { mut tx =>
         provide { sql.InTx(tx.id()) } {
             let slug: str = unique_slug("attachment", a.slug_source, 0, now)?
@@ -213,7 +220,7 @@ priv fn record_attachment(cfg: Config, auth: Auth, a: NewAttachment, now: i64, l
                 title: a.title.clone(),
                 author_id: auth.user.id,
                 mime_type: a.mime.clone(),
-                guid: attachment_guid(cfg, a.relative)?,
+                guid: a.guid.clone(),
                 published_at: format_datetime(now),
                 published_local: format_datetime(local),
                 modified_at: format_datetime(now),
