@@ -13,7 +13,7 @@ bloodpress keeps WordPress's data model and URL semantics: import a WordPress da
 - **Admin** at `/bp-admin`: posts, pages, categories, tags, users, settings and a media library with uploads (JPEG, PNG, GIF, WebP, AVIF, PDF, MP4, MP3; content checked against the extension, WordPress-style file names in `YYYY/MM` folders, image dimensions recorded). Argon2id passwords; imported WordPress hashes (phpass and WordPress 6.8 bcrypt) verify and are upgraded on first login. Hashed session tokens, CSRF tokens on every form, login throttling, roles (administrator, editor, author), strict security headers.
 - **Default theme**: responsive, accessible, light and dark, with a faithful `wpautop` port, Gutenberg block delimiter stripping, featured images with `srcset`, menus and pagination.
 - **Search**: a full-text index over titles, excerpts and post bodies as plain text, matching Greek and accented Latin with or without accents. Titles rank above excerpts above bodies, then newest first. On 4,000 posts a search takes 0.2 to 9 ms against 25 to 95 ms for a `LIKE` scan.
-- **Hooks**: `HeadTags`, `ContentFilter` and `Redirects` services that plugins extend with forwarding layers.
+- **Plugins**: forwarding layers over hook services: `HeadTags`, `ContentFilter` and `Redirects` for rendering, `Routes` to answer their own URLs (any method), `AdminPages` for admin screens under `/bp-admin/plugins/` and extra post-editor fields, and `migrate_plugin` for their own tables. The core sanitises plugin headers and checks sessions, capabilities and CSRF before a plugin screen runs.
 
 ## Quick start
 
