@@ -72,7 +72,7 @@ priv fn set_cookie_values(r: http.Response) -> Vec<str> {
 test "plugins answer GET and POST paths before routing" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, TestRoutes, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, TestRoutes, bloodpress.core.SearchEngine.Fts, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             let hello = http.call(.Get, "/hello.txt?x=1&y=%20", "User-Agent: probe/1.0")
             assert hello.status == 200
             assert hello.header("Content-Type") == .Some("text/plain; charset=utf-8")
@@ -88,7 +88,7 @@ test "plugins answer GET and POST paths before routing" {
 test "requests no plugin answers still route, and only GET and HEAD reach the router" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, TestRoutes, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, TestRoutes, bloodpress.core.SearchEngine.Fts, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             assert http.call(.Get, "/").status == 200
             assert http.call(.Get, "/category/news/morning-coffee/101/").status == 200
             assert http.call(.Head, "/about/").status == 200
@@ -107,7 +107,7 @@ test "requests no plugin answers still route, and only GET and HEAD reach the ro
 test "plugin headers are sanitised: CR/LF, bad names, hop-by-hop and admin cookies are dropped" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, TestRoutes, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, TestRoutes, bloodpress.core.SearchEngine.Fts, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             let r = http.call(.Get, "/headers")
             assert r.status == 302
             assert r.header("X-Plugin") == .Some("yes")
@@ -149,12 +149,12 @@ test "allowed_plugin_header keeps ordinary headers and refuses dangerous ones" {
 test "plugin requests over the body cap get 413 and store failures 500" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, TestRoutes, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, TestRoutes, bloodpress.core.SearchEngine.Fts, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             let big: str = ""
             for _ in 0..(MAX_PLUGIN_BODY_BYTES / 64 + 1) { big.push("0123456789012345678901234567890123456789012345678901234567890123") }
             assert http.call(.Post, "/form", "", big).status == 413
         }
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, FailingRoutes, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, FailingRoutes, bloodpress.core.SearchEngine.Fts, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             assert http.call(.Get, "/").status == 500
             assert http.call(.Post, "/form", "", "a=b").status == 500
         }
@@ -164,12 +164,12 @@ test "plugin requests over the body cap get 413 and store failures 500" {
 test "rendered pages carry the site URL in their context" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { ContextTheme, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { ContextTheme, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, bloodpress.core.SearchEngine.Fts, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             assert body_text(http.call(.Get, "/")) == "kind=PageKind.Home base=http://127.0.0.1:8080"
             assert body_text(http.call(.Get, "/about/")) == "kind=PageKind.Page base=http://127.0.0.1:8080"
             assert body_text(http.call(.Get, "/nothing-here/")) == "kind=PageKind.NotFound base=http://127.0.0.1:8080"
         }
-        provide { ContextTheme, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, Settings.Fixed(move Config {}), std.Log.Null, Site } {
+        provide { ContextTheme, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, bloodpress.core.SearchEngine.Fts, Settings.Fixed(move Config {}), std.Log.Null, Site } {
             assert body_text(http.call(.Get, "/category/news/morning-coffee/101/")) == "kind=PageKind.Single base=https://example.com"
         }
     }
@@ -178,7 +178,7 @@ test "rendered pages carry the site URL in their context" {
 test "themed plugin answers render inside the theme with the plugin's status and headers" {
     provide { std.sys.Host, sql.sqlite.Memory } {
         seed_site(false)?
-        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, TestRoutes, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { bloodpress.core.Theme.Plain, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, TestRoutes, bloodpress.core.SearchEngine.Fts, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             let r = http.call(.Post, "/themed", "", "a=b")
             assert r.status == 422
             assert r.header("Content-Type") == .Some("text/html; charset=utf-8")
@@ -196,10 +196,10 @@ test "themed plugin answers render inside the theme with the plugin's status and
             assert raw.header("Content-Type") == .Some("text/plain; charset=utf-8")
             assert !body_text(raw).contains("<!doctype html>")
         }
-        provide { ContextTheme, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, TestRoutes, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { ContextTheme, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, TestRoutes, bloodpress.core.SearchEngine.Fts, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             assert body_text(http.call(.Get, "/themed")) == "kind=PageKind.Plugin base=http://127.0.0.1:8080"
         }
-        provide { FailingTheme, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, TestRoutes, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+        provide { FailingTheme, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, TestRoutes, bloodpress.core.SearchEngine.Fts, Settings.Fixed(move site_config()), std.Log.Null, Site } {
             assert http.call(.Get, "/themed").status == 500
             assert http.call(.Get, "/hello.txt").status == 200
         }

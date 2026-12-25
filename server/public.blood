@@ -18,6 +18,7 @@ pub fn public_response(req: http.Request) -> http.Response needs {
     bloodpress.core.Redirects,
     bloodpress.core.Routes,
     bloodpress.core.PageCache,
+    bloodpress.core.SearchEngine,
     bloodpress.web.Settings,
     std.sys.Fs,
     std.Log,

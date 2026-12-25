@@ -6,6 +6,9 @@ namespace bloodpress.web
 /// The longest search query answered; longer ones get `400`.
 pub const MAX_SEARCH_BYTES: u64 = 256
 
+/// The most query-string fields handed to the search engine as `SearchRequest.params`.
+pub const MAX_SEARCH_PARAMS: u64 = 32
+
 priv const HTML: str = "text/html; charset=utf-8"
 priv const GONE_PAGE: str = "<!doctype html>\n<meta charset=\"utf-8\">\n<title>Gone</title>\n<h1>Gone</h1>\n<p>This page has been removed.</p>\n"
 priv const RSS: str = "application/rss+xml; charset=UTF-8"
@@ -22,8 +25,9 @@ priv enum Answer {
 /// `400`, overlong ones `414`, unknown content `404` rendered by the theme, store failures `500`.
 /// After the static mounts every request, whatever its method, is offered to the
 /// `bloodpress.core.Routes` plugins; only when none answers does routing (GET and HEAD) run.
-/// A themed plugin answer is rendered by the theme, and a theme failure answers `500`.
-pub fn handle(req: http.Request) -> http.Response needs { sql.Db, bloodpress.core.Theme, bloodpress.core.Redirects, bloodpress.core.Routes, Settings, std.sys.Fs, std.Log } {
+/// A themed plugin answer is rendered by the theme, and a theme failure answers `500`. Searches
+/// are answered by `bloodpress.core.SearchEngine`.
+pub fn handle(req: http.Request) -> http.Response needs { sql.Db, bloodpress.core.Theme, bloodpress.core.Redirects, bloodpress.core.Routes, bloodpress.core.SearchEngine, Settings, std.sys.Fs, std.Log } {
     let .Some(raw_path) = (try std.text.from_utf8_slice(req.path())).ok() else { return http.Response.status(400) }
     if raw_path.len() > MAX_PATH_BYTES { return http.Response.status(414) }
     let cfg = Settings.config()
@@ -51,7 +55,7 @@ pub fn handle(req: http.Request) -> http.Response needs { sql.Db, bloodpress.cor
 }
 
 /// The public site as an `http.App`: no router table, every request goes to `handle`.
-pub layer Site: http.App needs { sql.Db, bloodpress.core.Theme, bloodpress.core.Redirects, bloodpress.core.Routes, Settings, std.sys.Fs, std.Log } {
+pub layer Site: http.App needs { sql.Db, bloodpress.core.Theme, bloodpress.core.Redirects, bloodpress.core.Routes, bloodpress.core.SearchEngine, Settings, std.sys.Fs, std.Log } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let _ = b.len()
     }
@@ -73,7 +77,7 @@ priv fn respond(move answer: Answer, base_url: str) -> http.Response needs { blo
     }
 }
 
-priv fn resolve(raw_path: str, raw_query: str, target: Target, cfg: Config) -> Answer needs { sql.Db, bloodpress.core.Redirects } fails { sql.Error, BadRequest } {
+priv fn resolve(raw_path: str, raw_query: str, target: Target, cfg: Config) -> Answer needs { sql.Db, bloodpress.core.Redirects, bloodpress.core.SearchEngine } fails { sql.Error, BadRequest } {
     if bloodpress.core.Redirects.lookup(raw_path)? is .Some(r) {
         if r.status == 410 { return .Document { status: 410, content_type: HTML, body: GONE_PAGE } }
         if is_header_safe(r.to) && !r.to.is_empty() { return .Redirect { to: r.to.clone(), status: redirect_status(r.status) } }
@@ -85,7 +89,7 @@ priv fn resolve(raw_path: str, raw_query: str, target: Target, cfg: Config) -> A
     }
     let plan = plan_routes(target, load_scheme()?)
     if !raw_query.is_empty() && plan.primary.get_view(0) is .Some(.Home { page }) {
-        if query_value(raw_query, "s")? is .Some(q) { return search(q, page, requested, "", false)? }
+        if query_value(raw_query, "s")? is .Some(q) { return search(q, page, requested, raw_query, false)? }
     }
     let ask = Ask { target: target.clone(), requested, raw_query: raw_query.clone() }
     let guess: Option<str> = .None
@@ -128,7 +132,7 @@ priv enum Resolution {
     Miss
 }
 
-priv fn try_route(route: Route, ask: Ask, cfg: Config) -> Resolution needs { sql.Db } fails { sql.Error, BadRequest } {
+priv fn try_route(route: Route, ask: Ask, cfg: Config) -> Resolution needs { sql.Db, bloodpress.core.SearchEngine } fails { sql.Error, BadRequest } {
     match route {
         .Home { page } => .Found(home(page, ask.requested, ask.raw_query)?),
         .Post { found, previous } => post_route(found, previous, ask)?,
@@ -292,9 +296,11 @@ priv fn author(slug: str, page: i64, requested: str, raw_query: str) -> Resoluti
     .Found(.Render { view: .Author { author: u.clone(), paged }, ctx: bloodpress.core.PageContext { author_id: u.id, ..ctx }, status: 200 })
 }
 
-/// Search results for `query`. On `/search/<query>/` (`pretty`) a non-canonical spelling
-/// redirects; `?s=` is answered where it was asked.
-priv fn search(query: str, page: i64, requested: str, raw_query: str, pretty: bool) -> Answer needs { sql.Db } fails { sql.Error, BadRequest } {
+/// Search results for `query` from `bloodpress.core.SearchEngine`: its post IDs for `page`, loaded
+/// in the order given and limited to published posts and pages, paginated by its total (`404` past
+/// the last page). On `/search/<query>/` (`pretty`) a non-canonical spelling redirects; `?s=` is
+/// answered where it was asked.
+priv fn search(query: str, page: i64, requested: str, raw_query: str, pretty: bool) -> Answer needs { sql.Db, bloodpress.core.SearchEngine } fails { sql.Error, BadRequest } {
     if query.len() > MAX_SEARCH_BYTES { fail BadRequest {} }
     if page == 0 { return not_found(requested) }
     let text = query.trim()
@@ -303,9 +309,34 @@ priv fn search(query: str, page: i64, requested: str, raw_query: str, pretty: bo
         let canonical = bloodpress.core.paged_permalink(bloodpress.core.search_permalink(text), page)
         if !same_path(requested, canonical) { return moved_keeping(canonical, raw_query) }
     }
-    let filter: Option<str> = if text.is_empty() { .None } else { .Some(text.clone()) }
-    let .Some(paged) = paged_query(bloodpress.core.PostQuery { search: filter }, page)? else { return not_found(requested) }
-    .Render { view: .Search { query: text.clone(), paged }, ctx: context(.Search, requested, text, page), status: 200 }
+    let per_page = posts_per_page()?
+    let hits = bloodpress.core.SearchEngine.search(bloodpress.core.SearchRequest { query: text.clone(), page, per_page, params: search_params(raw_query) })?
+    let .Some(paged) = paginate(hits.total, page, per_page) else { return not_found(requested) }
+    let posts = public_results(hits.post_ids)?
+    .Render { view: .Search { query: text.clone(), paged: bloodpress.core.Paged { posts, ..paged } }, ctx: context(.Search, requested, text, page), status: 200 }
+}
+
+/// The decoded fields of `raw_query` other than `s` and `paged`, in order: at most
+/// `MAX_SEARCH_PARAMS`, and none from a bad escape on.
+pub fn search_params(raw_query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let at: u64 = 0
+    while out.len() < MAX_SEARCH_PARAMS {
+        let param = std.url.next_param(raw_query, mut at) catch {
+            NotFound { .. } | std.Malformed { .. } => break,
+        }
+        if param.key == "s" || param.key == "paged" { continue }
+        out.push((param.key.clone(), param.value.clone()))
+    }
+    out
+}
+
+/// The published posts and pages among `ids`, in the order of `ids`. Anything else a search
+/// engine returns (drafts, private entries, attachments, missing IDs) is left out.
+priv fn public_results(ids: Vec<i64>) -> Vec<bloodpress.core.Post> needs { sql.Db } fails { sql.Error } {
+    let found = bloodpress.core.posts_in_order(ids)?
+    found.retain { p => p.status == "publish" && (p.kind == "post" || p.kind == "page") }
+    found
 }
 
 /// The page whose full parent path is `path`.

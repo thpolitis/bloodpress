@@ -1,0 +1,124 @@
+namespace bloodpress.web
+
+/// A theme printing a search page's query, numbers and post IDs.
+priv layer ResultsTheme: bloodpress.core.Theme {
+    fn render(view: bloodpress.core.View, ctx: bloodpress.core.PageContext) -> str fails { sql.Error } {
+        let .Search { query, paged } = view else { return "not a search" }
+        let out: str = "q=$query total=${paged.total} page=${paged.page}/${paged.total_pages} ids="
+        for p in paged.posts { out.push("${p.id},") }
+        out
+    }
+}
+
+/// An engine that returns the outer engine's page backwards.
+priv layer ReversedSearch: bloodpress.core.SearchEngine needs { bloodpress.core.SearchEngine } {
+    fn search(req: bloodpress.core.SearchRequest) -> bloodpress.core.SearchHits fails { sql.Error } {
+        let hits = bloodpress.core.SearchEngine.search(req)?
+        let reversed: Vec<i64> = []
+        let i: u64 = hits.post_ids.len()
+        while i > 0 {
+            i -= 1
+            reversed.push(hits.post_ids[i])
+        }
+        bloodpress.core.SearchHits { total: hits.total, post_ids: reversed }
+    }
+}
+
+/// An engine reading plugin filters from `params`: `lang=el` finds post 103 alone, `mix=1` returns
+/// a draft, a page, a missing ID and an attachment around post 101, `total=N` claims `N` hits on
+/// every page. Seeing `s` or `paged` among the params answers post 104.
+priv layer FilterSearch: bloodpress.core.SearchEngine needs { bloodpress.core.SearchEngine, sql.Db } {
+    fn search(req: bloodpress.core.SearchRequest) -> bloodpress.core.SearchHits fails { sql.Error } {
+        for param in req.params {
+            if param.0 == "s" || param.0 == "paged" { return bloodpress.core.SearchHits { total: 1, post_ids: [104] } }
+        }
+        for param in req.params {
+            if param.0 == "lang" && param.1 == "el" { return bloodpress.core.SearchHits { total: 1, post_ids: [103] } }
+            if param.0 == "mix" { return bloodpress.core.SearchHits { total: 6, post_ids: [105, 101, 109, 99999, 300, 200] } }
+            if param.0 == "total" { return bloodpress.core.SearchHits { total: std.num.parse_i64(param.1) ?? 0, post_ids: [101] } }
+        }
+        bloodpress.core.SearchEngine.search(req)?
+    }
+}
+
+/// An engine that fails every search.
+priv layer FailingSearch: bloodpress.core.SearchEngine {
+    fn search(req: bloodpress.core.SearchRequest) -> bloodpress.core.SearchHits fails { sql.Error } {
+        fail sql.Error.Usage
+    }
+}
+
+priv fn seed_search_results() needs { sql.Db } fails { sql.Error } {
+    seed_site(false)?
+    let _ = bloodpress.core.save_post(bloodpress.core.Post { id: 300, kind: "attachment", status: "inherit", slug: "photo", title: "Photo" })?
+}
+
+test "search params are the decoded query fields other than s and paged" {
+    assert search_params("") == []
+    assert search_params("s=coffee") == []
+    assert search_params("s=coffee&lang=el&paged=2&q=%CE%BA%CE%B1%CF%86%CE%AD%CF%82&flag") == [("lang", "el"), ("q", "καφές"), ("flag", "")]
+    assert search_params("a=1&b=%ZZ&c=3") == [("a", "1")]
+    assert search_params("a+b=c+d&&=x") == [("a b", "c d"), ("", "x")]
+    let many: str = "s=x"
+    for i in 0..40 { many.push("&k$i=v") }
+    let params = search_params(many)
+    assert params.len() == MAX_SEARCH_PARAMS
+    assert params[0] == ("k0", "v")
+}
+
+test "the default engine answers searches as the listing query did" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        seed_search_results()?
+        provide { ResultsTheme, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, bloodpress.core.SearchEngine.Fts, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+            assert body_text(http.call(.Get, "/?s=body")) == "q=body total=3 page=1/2 ids=103,102,"
+            assert body_text(http.call(.Get, "/page/2/?s=body")) == "q=body total=3 page=2/2 ids=101,"
+            assert http.call(.Get, "/page/3/?s=body").status == 404
+            assert body_text(http.call(.Get, "/search/body/")) == "q=body total=3 page=1/2 ids=103,102,"
+            assert body_text(http.call(.Get, "/search/body/page/2/")) == "q=body total=3 page=2/2 ids=101,"
+            assert http.call(.Get, "/search/body/page/3/").status == 404
+            assert body_text(http.call(.Get, "/?s=")) == "q= total=4 page=1/2 ids=104,103,"
+            assert body_text(http.call(.Get, "/?s=+coffee+")) == "q=coffee total=1 page=1/1 ids=101,"
+            assert body_text(http.call(.Get, "/?s=secret")) == "q=secret total=0 page=1/1 ids="
+            assert body_text(http.call(.Get, "/?s=photo")) == "q=photo total=0 page=1/1 ids="
+        }
+    }
+}
+
+test "a custom engine reorders the results the router shows" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        seed_search_results()?
+        provide { ResultsTheme, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, bloodpress.core.SearchEngine.Fts, ReversedSearch, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+            assert body_text(http.call(.Get, "/?s=body")) == "q=body total=3 page=1/2 ids=102,103,"
+            assert body_text(http.call(.Get, "/search/body/")) == "q=body total=3 page=1/2 ids=102,103,"
+            assert body_text(http.call(.Get, "/page/2/?s=body")) == "q=body total=3 page=2/2 ids=101,"
+        }
+    }
+}
+
+test "an engine reads plugin filters, its total paginates and only public entries are shown" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        seed_search_results()?
+        provide { ResultsTheme, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, bloodpress.core.SearchEngine.Fts, FilterSearch, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+            assert body_text(http.call(.Get, "/?s=body&lang=el")) == "q=body total=1 page=1/1 ids=103,"
+            assert body_text(http.call(.Get, "/search/body/?lang=el")) == "q=body total=1 page=1/1 ids=103,"
+            assert body_text(http.call(.Get, "/?s=body&lang=en")) == "q=body total=3 page=1/2 ids=103,102,"
+            assert body_text(http.call(.Get, "/?s=body&mix=1")) == "q=body total=6 page=1/3 ids=101,109,200,"
+            assert body_text(http.call(.Get, "/?s=body&total=7")) == "q=body total=7 page=1/4 ids=101,"
+            assert body_text(http.call(.Get, "/page/4/?s=body&total=7")) == "q=body total=7 page=4/4 ids=101,"
+            assert http.call(.Get, "/page/5/?s=body&total=7").status == 404
+            assert body_text(http.call(.Get, "/?s=body&total=-5")) == "q=body total=0 page=1/1 ids=101,"
+            assert http.call(.Get, "/?s=body&bad=%ZZ").status == 400
+        }
+    }
+}
+
+test "a failing engine answers 500" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        seed_search_results()?
+        provide { ResultsTheme, bloodpress.core.Redirects.Base, bloodpress.core.Routes.Base, FailingSearch, Settings.Fixed(move site_config()), std.Log.Null, Site } {
+            assert http.call(.Get, "/?s=body").status == 500
+            assert http.call(.Get, "/search/body/").status == 500
+            assert http.call(.Get, "/").status == 200
+        }
+    }
+}
