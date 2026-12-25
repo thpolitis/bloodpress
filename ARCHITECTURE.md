@@ -21,7 +21,7 @@ Every directory below is a member of one Blood workspace (`workspace.blood`).
 ## Request flow
 
 1. `bloodpress.server` accepts the connection. Paths under `/bp-admin` go to `bloodpress.admin.handle`, everything else to `bloodpress.web.handle`.
-2. The router serves static mounts, then offers the request (any method) to the `Routes` hook; if no plugin answers, only GET and HEAD continue. It asks the `Redirects` hook, then resolves the path against the site's permalink settings into a `bloodpress.core.View` (front page, single, page, category, tag, author, search, not found), issuing 301s to canonical URLs where WordPress would.
+2. The router serves static mounts, then offers the request (any method) to the `Routes` hook; if no plugin answers, only GET and HEAD continue. It asks the `Redirects` hook, then resolves the path against the site's permalink settings into a `bloodpress.core.View` (front page, single, page, category, tag, author, search, not found; `Plugin` is reserved for themed plugin answers), issuing 301s to canonical URLs where WordPress would.
 3. The provided `Theme` layer renders the view, reading anything else it needs (menus, related posts) through `bloodpress.core` store functions, calling `HeadTags.head` inside `<head>` and `ContentFilter.content` on post bodies.
 
 ## Themes and plugins
@@ -33,7 +33,7 @@ A theme is a layer over `bloodpress.core.Theme`. A plugin is a set of forwarding
 | `HeadTags.head(ctx)` | by the theme inside `<head>` | appends meta tags, canonical links, structured data |
 | `ContentFilter.content(post, html)` | by the theme on every post body | rewrites the rendered body |
 | `Redirects.lookup(path)` | by the router before resolving a path | returns a 301/302/303/307/308 |
-| `Routes.answer(req)` | by the router after static mounts, for every method | answers its own URLs (sitemaps, form endpoints, feeds) with a `PluginResponse` |
+| `Routes.answer(req)` | by the router after static mounts, for every method | answers its own URLs (sitemaps, form endpoints, feeds) with a `PluginResponse`, raw or themed |
 | `AdminPages.menu()` / `page(req)` | by the admin for its navigation and `/bp-admin/plugins/<slug>[/<subpath>]` | adds menu entries and renders its screens |
 | `AdminPages.editor_fields(post)` / `save_editor_fields(id, fields)` | by the post and page editor | prints extra inputs inside the form and stores them after a save |
 
@@ -57,9 +57,17 @@ pub layer Seo.Routes: bloodpress.core.Routes needs { bloodpress.core.Routes, sql
 }
 ```
 
+A `PluginResponse` is sent raw by default: `body` with its `content_type`. With `themed: true` the router renders it inside the site theme instead: it builds a `PageContext { kind: .Plugin, path, title, base_url }`, calls `Theme.render(.Plugin { title, body_html: body }, ctx)` and sends the page as `text/html; charset=utf-8` with the plugin's `status` and allowed headers, ignoring `content_type`. The theme escapes `title` and prints `body_html` as trusted markup, so a form plugin's "sent" or error page gets the site's header, menus, footer and `HeadTags`. A theme failure answers `500`.
+
+```blood
+return .Some(bloodpress.core.PluginResponse { status: 422, themed: true, title: "Check the form", body: "<p>Please fill in your name.</p>" })
+```
+
+Themes that match `View` or `PageKind` exhaustively must handle `Plugin` (added in 0.3.0); the default theme renders it like a page, with the body class `view-plugin`.
+
 The core enforces the boundaries around plugin output:
 
-- **Routes**: the request body is capped at 1 MiB (`413` above it) and passed as UTF-8 text. Response headers whose name is not a token or whose value holds CR, LF or another control byte are dropped, as are hop-by-hop and framing headers, `Content-Type` (use the field), cookies named `bp_*` and cookies scoped to a path under the admin prefix. A status outside `200..=599` answers `500`. Admin paths never reach `Routes`.
+- **Routes**: the request body is capped at 1 MiB (`413` above it) and passed as UTF-8 text. Response headers whose name is not a token or whose value holds CR, LF or another control byte are dropped, as are hop-by-hop and framing headers, `Content-Type` (use the field), cookies named `bp_*` and cookies scoped to a path under the admin prefix. A status outside `200..=599` answers `500`, themed or not. Admin paths never reach `Routes`.
 - **AdminPages**: menu entries need a `[a-z0-9-]+` slug (64 bytes at most) and the first entry wins a duplicate slug. Each entry is shown to the roles its `AdminCapability` allows (`ManageOptions`: administrators; `EditOthersPosts`: editors and up; `EditPosts`: authors and up). Screens are only called for a signed-in user with that capability, and a `POST` only with a valid CSRF token; print `req.csrf_input` inside every form. The title is escaped; `body_html` is trusted markup. A `redirect` must be an admin path (it answers `303`); anything else is refused with `500`. A page with a `content_type` is sent raw (`body_raw`, e.g. a CSV export) with the admin's no-store, nosniff and CSP headers; of its `headers` only `Content-Disposition` is kept.
 
 Blood binds a layer's dependencies where the layer is provided, so the program's `main` is the composition root, the equivalent of `wp-config.php` plus the list of active plugins. It opens the database and provides the theme, the `.Base` layer of every hook service and each plugin's layers in one `provide`, then hands over to `bloodpress.server.serve` (see `app/main.blood`):
