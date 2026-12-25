@@ -32,7 +32,7 @@ printf '%s\n' "$ADMIN_PASSWORD" | ./bloodpress user-add --db site.sqlite --login
 
 Open `http://127.0.0.1:8080/` for the site and `http://127.0.0.1:8080/bp-admin/` for the admin. `bloodpress --help` lists every option.
 
-Admin uploads are written into the `--uploads` directory. When that directory belongs to another installation (for example a WordPress site still running against the same files), add `--uploads-read-only`: the public site keeps serving the files, while the admin shows uploads as disabled and refuses new ones. A site's `main` can make this the default with `Defaults { uploads_read_only: true }`. Media plugins write the sizes they generate to `--media-dir DIR`, served at `/media-out/`; leave it out when no plugin needs it.
+Admin uploads are written into the `--uploads` directory. When that directory belongs to another installation (for example a WordPress site still running against the same files), add `--uploads-read-only`: the public site keeps serving the files, while the admin shows uploads as disabled and refuses new ones. A site's `main` can make this the default with `Defaults { uploads_read_only: true }`. Media plugins write the sizes they generate to `--media-dir DIR`, served at `/media-out/`; leave it out when no plugin needs it. A site's `main` hands these to the plugins it composes as `serve` resolves them (flag, else `Defaults`, made absolute) with `opts.uploads_dir(defaults)`, `opts.media_dir(defaults)` and `opts.uploads_read_only(defaults)` on the `ServeArgs` that `start` returns.
 
 ### Upgrading to 0.5
 

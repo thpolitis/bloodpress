@@ -244,6 +244,8 @@ provide {
 }
 ```
 
+A plugin that works on the served files gets them from the same `ServeArgs`, resolved exactly as `serve` resolves them (the flag, else the `Defaults` value, made absolute): `opts.uploads_dir(defaults)` and `opts.media_dir(defaults)` return the directories (empty when not served) and `opts.uploads_read_only(defaults)` whether admin uploads are refused.
+
 Layers of the same service stack in the order written, each wrapping the ones before it, so the last plugin listed is asked first. A page cache plugin's layer takes the place of `bloodpress.core.PageCache.Off` instead of stacking on it.
 
 ## Data
